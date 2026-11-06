@@ -1551,9 +1551,15 @@ window.__ModuleLoader__.load({
         };
       }, [checkExternalChange]);
 
+      // Вкладка, за которой дерево должно «догнать» редактор. Ставится при
+      // переключении вкладок и после закрытия активной; разбирает его эффект
+      // ниже, где уже объявлены reveal и центровка.
+      const followTabRef = useRef(null);
+
       const switchTab = useCallback(async (path) => {
         const p = normPath(path);
         if (p === openPathRef.current) return;
+        followTabRef.current = p;
         await openFile(p);
         setHighlightPath(p);
       }, [openFile]);
@@ -1573,8 +1579,10 @@ window.__ModuleLoader__.load({
         } catch {}
         if (path === openPathRef.current) {
           const next = rest[rest.length - 1] || null;
-          if (next) await openFile(next);
-          else {
+          if (next) {
+            followTabRef.current = next;
+            await openFile(next);
+          } else {
             setOpenPath(null);
             openPathRef.current = null;
             if (editorRef.current) editorRef.current.setModel(null);
@@ -2605,6 +2613,47 @@ window.__ModuleLoader__.load({
         const treePath = await reveal(target);
         setTimeout(() => centerPathInTree(treePath), 120);
       };
+
+      // Переключили вкладку — дерево показывает её файл: подсветка и центровка в
+      // той области, которая сейчас на экране. Режим не переключаем, подсказок не
+      // показываем: это поведение «Показать в дереве», только по факту перехода.
+      useEffect(() => {
+        const target = followTabRef.current;
+        if (!target || target !== openPath) return undefined;
+        followTabRef.current = null;
+        let alive = true;
+        const follow = async () => {
+          if (mode === "meta") {
+            const body = treeBodyRef.current;
+            const same =
+              body &&
+              [...body.querySelectorAll("[data-meta-path]")].find(
+                (node) => node.dataset.metaPath && normPath(node.dataset.metaPath) === normPath(target),
+              );
+            // Узла нет — раздел свёрнут или файл не из метаданных; центровать нечего.
+            if (!same) return;
+            setMetaHighlight(same.dataset.metaPath);
+            centerRow(same);
+            return;
+          }
+          const rootNorm = normPath(rootPath).replace(/\/+$/, "");
+          const pathNorm = normPath(target);
+          // Файл вне корня проекта (вкладка могла приехать из чата): раскрывать
+          // от корня нечего, оставляем только подсветку вкладки.
+          if (!rootNorm || !pathNorm.toLowerCase().startsWith(rootNorm.toLowerCase())) return;
+          // Идёт поиск по дереву: reveal его сбросит и сотрёт запрос — не трогаем.
+          if (search.trim()) return;
+          const treePath = await reveal(target);
+          if (!alive) return;
+          setTimeout(() => {
+            if (alive) centerPathInTree(treePath);
+          }, 120);
+        };
+        follow().catch((e) => console.error("[dsh-bsl-editor] follow tab", e));
+        return () => {
+          alive = false;
+        };
+      }, [openPath, mode, search]);
 
       // Путь модуля относительно корня проекта — в буфер обмена.
       const copyModulePath = async () => {
