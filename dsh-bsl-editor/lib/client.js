@@ -1,9 +1,9 @@
 // dsh-bsl-editor — client half.
 //
 // A "1C" conversation.view tab: file tree (with git badges) on the left,
-// a Monaco editor (loaded from CDN) on the right, wired to bsl-language-server
-// over a native WebSocket for diagnostics, completion, hover, go-to-definition
-// and formatting. Inline git-change gutter decorations come from the host's
+// a Monaco editor (loaded from CDN) on the right, plus a metadata tree and
+// static go-to-definition over the same XML export. Inline git-change gutter
+// decorations come from the host's
 // /bsl/git-diff route.
 window.__ModuleLoader__.load({
   id: "dsh-bsl-editor",
@@ -35,22 +35,126 @@ window.__ModuleLoader__.load({
     // Сколько подсказка затухает, прежде чем её уберут с экрана. Тот же порядок,
     // что у появления: 200 мс — переход виден, но не задерживает.
     const NOTICE_FADE_MS = 200;
-    // Крестик закрытия у плашки сообщения.
-    const NOTICE_CLOSE_CSS = { pointerEvents: "auto", flexShrink: 0, cursor: "pointer", opacity: 0.55, padding: "0 2px", lineHeight: 1 };
+    // Сколько живёт сообщение поверх окна (отправка ссылки в чат).
+    const TOAST_MS = 2200;
+
+    // Подсказки повторяют тосты самого DSH (перенос чата в архив): тёмная
+    // поверхность в обеих темах, крупный радиус, строка 14/22 и значок слева.
+    // Геометрия значков — те же 16×16 глифы: круг с галочкой и круг с
+    // восклицательным знаком.
+    const NOTICE_GLYPH = {
+      success: [
+        { d: "M12.5303 6.53027L8.80273 10.2578C8.54967 10.5109 8.31796 10.7439 8.10645 10.9141C7.88375 11.0932 7.616 11.2602 7.27344 11.3145C7.09229 11.3431 6.90771 11.3431 6.72656 11.3145C6.384 11.2602 6.11625 11.0932 5.89355 10.9141C5.68204 10.7439 5.45033 10.5109 5.19727 10.2578L3.46973 8.53027L4.53027 7.46973L6.25781 9.19727C6.53457 9.47402 6.70036 9.63859 6.83398 9.74609C6.95637 9.84453 6.98241 9.83644 6.96094 9.83301C6.98679 9.83709 7.01321 9.83709 7.03906 9.83301C7.01759 9.83644 7.04363 9.84453 7.16602 9.74609C7.29964 9.63859 7.46543 9.47402 7.74219 9.19727L11.4697 5.46973L12.5303 6.53027Z", fill: "currentColor" },
+        { d: "M14.5996 8C14.5996 4.35492 11.6451 1.40039 8 1.40039C4.35492 1.40039 1.40039 4.35492 1.40039 8C1.40039 11.6451 4.35492 14.5996 8 14.5996C11.6451 14.5996 14.5996 11.6451 14.5996 8ZM15.9004 8C15.9004 12.363 12.363 15.9004 8 15.9004C3.63695 15.9004 0.0996094 12.363 0.0996094 8C0.0996094 3.63695 3.63695 0.0996094 8 0.0996094C12.363 0.0996094 15.9004 3.63695 15.9004 8Z", fill: "currentColor" },
+      ],
+      warning: [
+        { d: "M8 14.5C11.5899 14.5 14.5 11.5899 14.5 8C14.5 4.41015 11.5899 1.5 8 1.5C4.41015 1.5 1.5 4.41015 1.5 8C1.5 11.5899 4.41015 14.5 8 14.5Z", stroke: "currentColor", fill: "none" },
+        { d: "M8 4.29199V9.79199", stroke: "currentColor", fill: "none" },
+        { d: "M8 10.708V11.708", stroke: "currentColor", fill: "none" },
+      ],
+    };
+
+    // Одна таблица стилей на оба вида подсказки: плашку в редакторе и сообщение
+    // поверх окна. Внешний вид держим вместе, чтобы они не разъезжались.
+    const NOTICE_CSS = [
+      // В редакторе: сверху, под полосой вкладок; клики по коду не перехватывает.
+      ".bsl-notice{position:absolute;top:8px;left:50%;transform:translateX(-50%);z-index:10;max-width:calc(100% - 24px);display:flex;justify-content:center;pointer-events:none}",
+      // То же сообщение поверх окна — низ по центру.
+      ".bsl-toast-float{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);z-index:2147483000;display:flex;justify-content:center;pointer-events:none;max-width:min(640px,calc(100vw - 48px))}",
+      // Поверхность тоста DSH: тёмная в обеих темах, радиус --dsw-radius-lg,
+      // тень --dsw-shadow-lv3, одна строка 14/22.
+      ".bsl-notice-pill{pointer-events:auto;display:inline-flex;align-items:center;gap:10px;width:max-content;max-width:min(640px,calc(100vw - 48px));padding:12px 16px;border-radius:var(--dsw-radius-lg,16px);background:var(--dsw-alias-toast-bg,#353638);color:var(--dsw-alias-toast-label,#fff);font-family:var(--dsw-font-family,inherit);font-size:14px;line-height:22px;text-align:left;white-space:pre-wrap;box-shadow:var(--dsw-shadow-lv3,0 0 1px rgba(0,0,0,.2),0 12px 32px rgba(0,0,0,.16));animation:bsl-notice-in .16s ease-out}",
+      ".bsl-notice-text{min-width:0}",
+      ".bsl-notice-icon{display:grid;place-items:center;flex:none;color:var(--dsw-alias-state-warn-label,#dd8629)}",
+      ".bsl-notice-icon-success{color:var(--dsw-alias-state-success-primary,#22c55e)}",
+      // Действие — синим текстом в строку, как в тосте DSH: на тёмной плашке
+      // кнопка с фоном читается как второй интерфейс.
+      ".bsl-notice-action{border:0;background:none;padding:0;margin-inline:3px;color:var(--dsw-static-deepseek-400,#7aaaff);font:inherit;line-height:inherit;cursor:pointer}",
+      ".bsl-notice-action:hover{opacity:.8}",
+      ".bsl-notice-close{flex:none;cursor:pointer;opacity:.55;padding:0 2px;line-height:1;transition:opacity .12s}",
+      ".bsl-notice-close:hover{opacity:1}",
+      ".bsl-notice-leaving .bsl-notice-pill{animation:bsl-notice-out .2s ease-in forwards}",
+      "@keyframes bsl-notice-in{from{opacity:0;transform:translateY(-6px)}to{opacity:1;transform:none}}",
+      "@keyframes bsl-notice-out{to{opacity:0;transform:translateY(-6px)}}",
+      // Без движения: сдвиг убираем, затухание оставляем — иначе плашка исчезает
+      // рывком и читается как сбой отрисовки.
+      "@media (prefers-reduced-motion: reduce){.bsl-notice-pill{animation:bsl-notice-fade .16s ease-out}@keyframes bsl-notice-fade{from{opacity:0}to{opacity:1}}}",
+    ].join("");
+
+    function ensureNoticeCss() {
+      if (document.querySelector("style[data-dsh-bsl-notice-css]")) return;
+      const st = document.createElement("style");
+      st.setAttribute("data-dsh-bsl-notice-css", "1");
+      st.textContent = NOTICE_CSS;
+      document.head.appendChild(st);
+    }
+
+    // Значок подсказки для обычного DOM (сообщение поверх окна).
+    function noticeIconNode(tone) {
+      const paths = NOTICE_GLYPH[tone];
+      if (!paths) return null;
+      const ns = "http://www.w3.org/2000/svg";
+      const span = document.createElement("span");
+      span.className = "bsl-notice-icon" + (tone === "success" ? " bsl-notice-icon-success" : "");
+      span.setAttribute("aria-hidden", "true");
+      const svg = document.createElementNS(ns, "svg");
+      for (const [key, value] of Object.entries({ width: "16", height: "16", viewBox: "0 0 16 16", fill: "none", "stroke-width": "1" })) {
+        svg.setAttribute(key, value);
+      }
+      for (const spec of paths) {
+        const path = document.createElementNS(ns, "path");
+        for (const [key, value] of Object.entries(spec)) path.setAttribute(key, value);
+        svg.appendChild(path);
+      }
+      span.appendChild(svg);
+      return span;
+    }
+
+    // Тот же значок для плашки, которую рисует React.
+    function noticeIconElement(tone) {
+      const paths = NOTICE_GLYPH[tone];
+      if (!paths) return null;
+      return jsx("span", {
+        className: "bsl-notice-icon" + (tone === "success" ? " bsl-notice-icon-success" : ""),
+        "aria-hidden": "true",
+        children: jsx("svg", { width: 16, height: 16, viewBox: "0 0 16 16", fill: "none", strokeWidth: 1, children:
+          paths.map((spec, i) => jsx("path", { key: i, ...spec })),
+        }),
+      });
+    }
 
     // Transient toast (fixed, bottom-centre) for editor actions.
     function showToast(msg) {
-      let t = document.querySelector("[data-bsl-toast]");
-      if (!t) {
-        t = document.createElement("div");
-        t.setAttribute("data-bsl-toast", "1");
-        t.style.cssText = "position:fixed;left:50%;bottom:24px;transform:translateX(-50%);z-index:2147483000;background:rgba(20,22,28,.95);color:#e6e6e6;padding:8px 14px;border-radius:10px;font:var(--dsw-font-s-14);box-shadow:0 6px 20px rgba(0,0,0,.35);pointer-events:none;opacity:0;transition:opacity .18s";
-        document.body.appendChild(t);
+      ensureNoticeCss();
+      let host = document.querySelector("[data-bsl-toast]");
+      if (!host) {
+        host = document.createElement("div");
+        host.setAttribute("data-bsl-toast", "1");
+        host.className = "bsl-toast-float";
+        document.body.appendChild(host);
       }
-      t.textContent = msg;
-      t.style.opacity = "1";
-      clearTimeout(t._timer);
-      t._timer = setTimeout(() => { t.style.opacity = "0"; }, 2200);
+      clearTimeout(host._timer);
+      clearTimeout(host._fade);
+      host.classList.remove("bsl-notice-leaving");
+      const pill = document.createElement("span");
+      pill.className = "bsl-notice-pill";
+      const icon = noticeIconNode("success");
+      if (icon) pill.appendChild(icon);
+      const text = document.createElement("span");
+      text.className = "bsl-notice-text";
+      text.textContent = msg;
+      pill.appendChild(text);
+      // Свежий узел на каждое сообщение — плашка появляется заново, а не мигает
+      // на месте прежней.
+      host.textContent = "";
+      host.appendChild(pill);
+      host._timer = setTimeout(() => {
+        host.classList.add("bsl-notice-leaving");
+        host._fade = setTimeout(() => {
+          host.classList.remove("bsl-notice-leaving");
+          host.textContent = "";
+        }, NOTICE_FADE_MS);
+      }, TOAST_MS);
     }
 
     // Client cordis ctx (captured in apply) — reach the composer through its
@@ -109,9 +213,8 @@ window.__ModuleLoader__.load({
       "https://unpkg.com/monaco-editor@0.52.2/min/vs",
       "https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.52.2/min/vs",
     ];
-    const LSP_PATH = "/lsp";
 
-    // Map a file path to a Monaco language id (for syntax highlighting without LSP).
+    // Map a file path to a Monaco language id (for syntax highlighting).
     function langFor(path) {
       const ext = (path || "").slice(path.lastIndexOf(".")).toLowerCase();
       const m = {
@@ -411,111 +514,6 @@ window.__ModuleLoader__.load({
       };
     }
 
-    // ── LSP client over native WebSocket ───────────────────────────────────
-    class LspClient {
-      constructor(url, rootUri) {
-        this.url = url;
-        this.rootUri = rootUri;
-        this.id = 0;
-        this.pending = new Map();
-        this.onDiagnostics = null;
-        this.ws = null;
-      }
-      async connect() {
-        let lastErr;
-        for (let attempt = 1; attempt <= 20; attempt++) {
-          try {
-            await this._connectOnce();
-            return;
-          } catch (e) {
-            lastErr = e;
-            await new Promise((r) => setTimeout(r, 1000));
-          }
-        }
-        throw lastErr;
-      }
-      _connectOnce() {
-        return new Promise((resolve, reject) => {
-          const ws = new WebSocket(this.url);
-          this.ws = ws;
-          let settled = false;
-          const fail = (err) => {
-            if (settled) return;
-            settled = true;
-            // Reject every in-flight request too — otherwise a close during
-            // initialize/completion hangs the caller forever (infinite
-            // "LSP подключение…").
-            for (const p of this.pending.values()) p.reject(err);
-            this.pending.clear();
-            reject(err);
-          };
-          ws.onopen = async () => {
-            try {
-              await this.request("initialize", {
-                processId: null,
-                rootUri: this.rootUri,
-                capabilities: {
-                  textDocument: {
-                    publishDiagnostics: { relatedInformation: true },
-                    hover: { contentFormat: ["markdown"] },
-                    completion: { completionItem: { snippetSupport: false } },
-                    definition: {},
-                    formatting: {},
-                    synchronization: { didChange: 2 },
-                  },
-                },
-              });
-              this.notify("initialized", {});
-              if (!settled) { settled = true; resolve(); }
-            } catch (e) {
-              fail(e);
-            }
-          };
-          ws.onerror = () => fail(new Error("ws error"));
-          ws.onmessage = (ev) => this._handle(JSON.parse(ev.data));
-          ws.onclose = () => fail(new Error("ws closed"));
-        });
-      }
-      _handle(msg) {
-        if (msg.method === "textDocument/publishDiagnostics" && this.onDiagnostics) {
-          this.onDiagnostics(msg.params.uri, msg.params.diagnostics);
-        } else if (msg.id !== undefined && msg.method) {
-          // Server -> client REQUEST (has `method` + `id`): window/showMessageRequest,
-          // window/workDoneProgress/create, ... bsl-language-server BLOCKS the
-          // initialize handshake until these are answered, so reply `null`.
-          // Must be checked BEFORE `pending` — a response carries `id` but no `method`,
-          // and server request ids can numerically collide with our request ids.
-          try {
-            this.ws.send(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: null }));
-          } catch {}
-        } else if (msg.id !== undefined && this.pending.has(msg.id)) {
-          // RESPONSE to one of our requests (id, no method).
-          const { resolve, reject } = this.pending.get(msg.id);
-          this.pending.delete(msg.id);
-          if (msg.error) reject(new Error(msg.error.message));
-          else resolve(msg.result);
-        }
-      }
-      request(method, params) {
-        const id = ++this.id;
-        return new Promise((resolve, reject) => {
-          if (!this.ws || this.ws.readyState !== 1) {
-            reject(new Error("LSP соединение закрыто"));
-            return;
-          }
-          this.pending.set(id, { resolve, reject });
-          this.ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
-        });
-      }
-      notify(method, params) {
-        // Never throw on a dead socket — file opening must not depend on LSP.
-        if (!this.ws || this.ws.readyState !== 1) return;
-        try {
-          this.ws.send(JSON.stringify({ jsonrpc: "2.0", method, params }));
-        } catch {}
-      }
-    }
-
     // ── Editor view component ──────────────────────────────────────────────
     // A fixed-size, non-shrinking slot for a row icon: SVG icons default to
     // flex-shrink:1 and, on deep rows with long names, get squeezed smaller than
@@ -561,6 +559,26 @@ window.__ModuleLoader__.load({
     // Открытия, пришедшие когда вкладка Editor не смонтирована (пользователь
     // в чате): применяются при следующем монтировании EditorView.
     let pendingOpens = [];
+
+    // Хвост «:строка» или «#Lстрока» в адресе: панель анализа передаёт место
+    // замечания вместе с путём, чтобы редактор открылся на нужной строке.
+    function splitLineSpec(raw) {
+      const text = String(raw ?? "").trim();
+      const hash = /^(.*?)[#:][Ll]([1-9]\d{0,7})(?::([1-9]\d{0,7}))?$/.exec(text);
+      if (hash) return { path: hash[1], line: Number(hash[2]), column: hash[3] ? Number(hash[3]) : undefined };
+      const tail = /^(.*?):([1-9]\d{0,7})(?::([1-9]\d{0,7}))?$/.exec(text);
+      // «C:131» и «:131» остаются путями: слева от двоеточия должен быть не диск.
+      if (tail && tail[1].length > 2 && !/^[a-zA-Z]$/.test(tail[1])) {
+        return { path: tail[1], line: Number(tail[2]), column: tail[3] ? Number(tail[3]) : undefined };
+      }
+      return { path: text, line: undefined, column: undefined };
+    }
+
+    // Плагины иногда отдают абсолютный путь с ведущим разделителем
+    // («\D:\проект\…»): при склейке с корнем такой путь уводит за его пределы.
+    function stripStrayRoot(text) {
+      return String(text ?? "").replace(/^[\\/]+(?=[A-Za-z]:[\\/])/, "");
+    }
 
     // Канонический путь вкладок: обратные слеши → прямые, диск в верхний регистр.
     function normPath(p) {
@@ -681,6 +699,13 @@ window.__ModuleLoader__.load({
       if (d.inIndex) return d.inIndex + " " + changesWord(d.inIndex) + " уже в индексе";
       if (d.noMatch) return "Просмотренные изменения отправить не удалось — файлы правились после просмотра, обновите вид";
       return "Отправлять нечего";
+    }
+
+    // Значок подсказки по итогу отправки в индекс: что-то легло в индекс —
+    // галочка; иначе сообщение говорит, почему не вышло.
+    function stageTone(data) {
+      const d = data || {};
+      return d.staged || d.already || d.inIndex ? "success" : "warning";
     }
 
     // Разбор unified diff на изменения. Каждый изменение знает: свой номер внутри
@@ -826,6 +851,7 @@ window.__ModuleLoader__.load({
       const [metaHighlight, setMetaHighlight] = useState(editorPersist.metaHighlight);
       const [editorNotice, setEditorNotice] = useState(null); // transient banner over the editor
       const [noticeSticky, setNoticeSticky] = useState(false); // у плашки есть кнопка действия
+      const [noticeTone, setNoticeTone] = useState(null); // значок: success | warning | без значка
       const [noticeLeaving, setNoticeLeaving] = useState(false); // плашка затухает перед уборкой
       // Подсказка сверху гаснет сама: плашка, которая висит, пока её не сменит
       // следующее действие, читается как поломка («ошибка появилась и висит не
@@ -845,7 +871,9 @@ window.__ModuleLoader__.load({
       }, []);
       // sticky — сообщение, которое гаснет только по решению человека (у него
       // есть кнопка действия: «Перезагрузить с диска»).
-      const showNotice = useCallback((text, sticky = false) => {
+      // tone — значок слева, как в тосте DSH: success (сделано) или warning
+      // (что-то не вышло / нечего делать). Без tone плашка остаётся текстом.
+      const showNotice = useCallback((text, sticky = false, tone = null) => {
         if (noticeTimerRef.current) {
           clearTimeout(noticeTimerRef.current);
           noticeTimerRef.current = null;
@@ -857,6 +885,7 @@ window.__ModuleLoader__.load({
         setNoticeLeaving(false); // новое сообщение отменяет затухание прежнего
         setEditorNotice(text || null);
         setNoticeSticky(!!text && !!sticky);
+        setNoticeTone(text ? tone : null);
         if (!text || sticky) return;
         noticeTimerRef.current = setTimeout(() => {
           noticeTimerRef.current = null;
@@ -876,9 +905,6 @@ window.__ModuleLoader__.load({
         if (noticeFadeRef.current) clearTimeout(noticeFadeRef.current);
       }, []);
       const [ctxMenu, setCtxMenu] = useState(null); // { x, y, item } — meta-tree context menu
-      const [lspReady, setLspReady] = useState(false); // LSP WebSocket connected
-      const [lspError, setLspError] = useState(""); // last LSP failure, shown in the status bar
-      const [lspAttempt, setLspAttempt] = useState(0); // bump to retry the LSP connection
       const [monacoError, setMonacoError] = useState(""); // editor load failure, shown in the placeholder
       const [cfg, setCfg] = useState(null); // /bsl/config result (plugin settings)
 
@@ -888,8 +914,6 @@ window.__ModuleLoader__.load({
       const monacoRef = useRef(null);
       const modelRef = useRef(null);
       const dirtySubRef = useRef(null); // monaco model onDidChangeContent subscription
-      const lspRef = useRef(null);
-      const autoRetriesRef = useRef(0); // bounded auto-reconnect counter for LSP
       const containerRef = useRef(null);
       const addedDecoIdsRef = useRef([]);
       const diffZoneIdsRef = useRef([]);
@@ -899,6 +923,9 @@ window.__ModuleLoader__.load({
       const rootPathRef = useRef("");
       const openPathRef = useRef(editorPersist.openPath || "");
       const mouseInEditorRef = useRef(false);
+      // Своё контекстное меню в редакторе: встроенное английское, а команды и
+      // подсказки в остальном окне — русские.
+      const [codeMenu, setCodeMenu] = useState(null);
       const staticNavRef = useRef(null); // { word, targets, index } for F12 cycling
       const f12BoundRef = useRef(null); // editor.addCommand id — bind F12 once
       const diffNavRef = useRef({ anchors: [], index: -1 }); // якоря изменений + текущий индекс (вне useState — без ререндеров)
@@ -977,7 +1004,7 @@ window.__ModuleLoader__.load({
         };
       }, []);
 
-      // Fetch the workspace title. LSP is intentionally deferred — the editor
+      // Заголовок рабочей папки берём отдельно: он нужен первому экрану,
       // works as a file browser + Monaco (syntax highlighting) on its own.
       useEffect(() => {
         if (!document.querySelector("style[data-dsh-bsl-tree-css]")) {
@@ -1025,19 +1052,11 @@ window.__ModuleLoader__.load({
             // яркости держит их контраст (#313131 на #929292) и не трогает
             // тёмную тему.
             + "body:not([data-ds-dark-theme]) .bsl-meta-icon{filter:invert(.85)}"
-            + ".dm-float,.dm-float-panel{top:84px!important}"
-            // Подсказка редактора: тонкой полоской сверху, под полосой вкладок, и
-            // сама гаснет (NOTICE_MS). По центру поверх кода она закрывала ровно ту
-            // строку, к которой относилась, и читалась как помеха.
-            + ".bsl-notice{position:absolute;top:8px;left:50%;transform:translateX(-50%);z-index:10;max-width:calc(100% - 24px);display:flex;justify-content:center;pointer-events:none}"
-            + ".bsl-notice-pill{pointer-events:auto;display:inline-flex;align-items:center;gap:10px;padding:6px 12px;border-radius:8px;background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l2);box-shadow:0 4px 14px rgba(0,0,0,.35);text-align:left;font:var(--dsw-font-s-14);color:var(--dsw-alias-label-primary);white-space:pre-wrap;animation:bsl-notice-in .16s ease-out}"
-            // Затухание перед уборкой: исчезать рывком — то же самое, что появляться
-            // рывком. Анимируется сама плашка, а не контейнер: у контейнера
-            // transform:translateX(-50%), и keyframes с transform:none сносят центровку.
-            + ".bsl-notice-leaving .bsl-notice-pill{animation:bsl-notice-out .2s ease-in forwards}"
-            + "@keyframes bsl-notice-in{from{opacity:0;transform:translateY(-6px)}to{opacity:1;transform:none}}"
-            + "@keyframes bsl-notice-out{to{opacity:0;transform:translateY(-6px)}}";
+            + ".dm-float,.dm-float-panel{top:84px!important}";
           document.head.appendChild(st);
+          // Подсказки — своей таблицей стилей: их рисуют обе половины (React в
+          // редакторе и обычный DOM поверх окна), правила должны быть одни.
+          ensureNoticeCss();
         }
         let alive = true;
         (async () => {
@@ -1055,67 +1074,11 @@ window.__ModuleLoader__.load({
         fetchJson("/bsl/config")
           .then((c) => { if (alive) setCfg(c); })
           .catch(() => {
-            if (alive) setCfg({ lspEnabled: false, serverPort: 8025, serverBin: "", sourceExtensions: [".bsl", ".os"], workspaceDir: "" });
+            if (alive) setCfg({ sourceExtensions: [".bsl", ".os"], workspaceDir: "" });
           });
         return () => { alive = false; };
       }, []);
 
-      // LSP: ensure bsl-language-server is running (the host spawns it on
-      // demand, JVM+Tomcat boot takes 2-10s) and connect the WebSocket client.
-      // The editor stays fully usable meanwhile — providers are wired in a
-      // separate effect once BOTH Monaco and LSP are ready. Bumping lspAttempt
-      // (status-bar click) or changing settings re-runs this whole sequence.
-      useEffect(() => {
-        // Master switch: LSP off — or config not loaded yet — stand down.
-        // (cfg === null on first mount: the fetch below is still in flight;
-        // starting the server before knowing the switch state would spawn
-        // BSL even with lspEnabled: false.)
-        if (!cfg || !cfg.lspEnabled) {
-          setLspReady(false);
-          setLspError("");
-          return;
-        }
-        let alive = true;
-        (async () => {
-          try {
-            const status0 = await fetchJson("/bsl/lsp-status");
-            const port = cfg?.serverPort || status0.port || 8025;
-            // lsp-start is idempotent: it probes the port and only spawns when
-            // the server is actually missing (a stale "running" state can't
-            // block a respawn). Always call it — it's the single source of truth.
-            const started = await fetchJson("/bsl/lsp-start");
-            if (!alive) return;
-            if (started.state !== "running") throw new Error(started.reason || "LSP server not running");
-            const wsInfo = await fetchJson("/bsl/workspaces");
-            const rootUri = "file:///" + (wsInfo.root || "").replace(/\\/g, "/");
-            const lsp = new LspClient(`ws://127.0.0.1:${port}${LSP_PATH}`, rootUri);
-            lspRef.current = lsp;
-            await lsp.connect();
-            if (!alive) { lsp.ws?.close(); return; }
-            autoRetriesRef.current = 0;
-            lsp.ws.onclose = () => {
-              if (!alive) return;
-              setLspReady(false);
-              // Auto-reconnect (bounded): the server may be restarted by a DSH
-              // reload or crash on a huge config — the editor should self-heal
-              // instead of waiting for a manual click.
-              if (autoRetriesRef.current < 3) {
-                autoRetriesRef.current += 1;
-                setLspError("");
-                setLspAttempt((n) => n + 1);
-              } else {
-                setLspError("LSP сервер отключился — нажмите для повтора");
-              }
-            };
-            setLspReady(true);
-            setLspError("");
-          } catch (e) {
-            console.error("[dsh-bsl-editor] lsp", e);
-            if (alive) setLspError(String(e?.message || e));
-          }
-        })();
-        return () => { alive = false; lspRef.current?.ws?.close(); lspRef.current = null; };
-      }, [lspAttempt, cfg]);
 
       // create the Monaco editor once
       useEffect(() => {
@@ -1176,6 +1139,8 @@ window.__ModuleLoader__.load({
             language: "bsl",
             theme: "bsl-dark",
             automaticLayout: true,
+            // Встроенное меню английское — показываем своё.
+            contextmenu: false,
             minimap: { enabled: true },
             fontSize: 14,
             scrollBeyondLastLine: false,
@@ -1201,11 +1166,37 @@ window.__ModuleLoader__.load({
           // instead of a lonely first line.
           if (!openPathRef.current) {
             editor.setModel(null);
-            showNotice("Выберите файл из дерева");
+            showNotice("Выберите файл из дерева", false, "warning");
           }
           // Official 1C TextMate grammar replaces the Monarch fallback once
           // the TM stack is ready (best-effort, never blocks the editor).
           wireTmGrammar(monaco);
+
+          // Context-menu action: put the module path on the clipboard. The path
+          // is relative to the project root, which is what the analysis panel
+          // (and its «Проверить» field) resolves against.
+          editor.addAction({
+            id: "bsl-copy-path",
+            label: "Скопировать путь модуля",
+            contextMenuGroupId: "9_cutcopypaste",
+            contextMenuOrder: 1.4,
+            run: async (ed) => {
+              const model = ed.getModel();
+              if (!model) return;
+              const full = (model.uri.fsPath || model.uri.path || "").replace(/\\/g, "/").replace(/^\/+/, "");
+              const root = (rootPathRef.current || "").replace(/\\/g, "/").replace(/^\/+/, "");
+              const rel =
+                root && full.toLowerCase().startsWith(root.toLowerCase())
+                  ? full.slice(root.length).replace(/^\/+/, "")
+                  : full;
+              try {
+                await navigator.clipboard.writeText(rel);
+                showNotice("Путь скопирован: " + rel, false, "success");
+              } catch {
+                showNotice("Буфер обмена недоступен", false, "warning");
+              }
+            },
+          });
 
           // Context-menu action: reference the current selection in the chat.
           editor.addAction({
@@ -1433,7 +1424,7 @@ window.__ModuleLoader__.load({
               refreshGitDecorationsRef.current?.(fullPath);
             } catch {}
           };
-          showNotice("Файл изменён на диске. Ваши правки сохранены в буфере.", true);
+          showNotice("Файл изменён на диске. Ваши правки сохранены в буфере.", true, "warning");
         } else {
           const data = await fetchJson("/bsl/read?path=" + encodeURIComponent(fullPath));
           // Контент совпал (mtime обновился без изменения текста) —
@@ -1505,11 +1496,6 @@ window.__ModuleLoader__.load({
               modelMtimesRef.current.set(fullPath, data.mtimeMs ?? null);
               bomRef.current.set(fullPath, !!data.bom);
               encRef.current.set(fullPath, data.encoding || "utf-8");
-              if (lspRef.current) {
-                lspRef.current.notify("textDocument/didOpen", {
-                  textDocument: { uri: uri.toString(), languageId: "bsl", version: 1, text: data.content },
-                });
-              }
             }
           } else {
             setOpenContent(model.getValue());
@@ -1594,7 +1580,7 @@ window.__ModuleLoader__.load({
             if (editorRef.current) editorRef.current.setModel(null);
             modelRef.current = null;
             resetDiffViewRef.current?.();
-            showNotice("Выберите файл из дерева");
+            showNotice("Выберите файл из дерева", false, "warning");
             setHighlightPath(null);
           }
         }
@@ -1922,7 +1908,7 @@ window.__ModuleLoader__.load({
         const path = openPathRef.current;
         if (!path) return;
         if (openBuffersRef.current.has(path)) {
-          showNotice("Сначала сохраните файл (Ctrl+S): иначе откат потеряет несохранённые правки");
+          showNotice("Сначала сохраните файл (Ctrl+S): иначе откат потеряет несохранённые правки", false, "warning");
           return;
         }
         if (hunkBusyRef.current) return;
@@ -1934,10 +1920,10 @@ window.__ModuleLoader__.load({
             body: JSON.stringify({ path, index: hunk.index, source: hunk.source, expect: hunk.header }),
           });
           const data = await res.json().catch(() => ({}));
-          if (!res.ok || data.ok === false) showNotice("Отклонить не удалось: " + (data.error || ("HTTP " + res.status)));
+          if (!res.ok || data.ok === false) showNotice("Отклонить не удалось: " + (data.error || ("HTTP " + res.status)), false, "warning");
           else showNotice(null);
         } catch (e) {
-          showNotice("Отклонить не удалось: " + (e?.message || String(e)));
+          showNotice("Отклонить не удалось: " + (e?.message || String(e)), false, "warning");
         } finally {
           setHunksBusy(false);
         }
@@ -1972,7 +1958,7 @@ window.__ModuleLoader__.load({
         const path = openPathRef.current;
         if (!path) return;
         if (openBuffersRef.current.has(path)) {
-          showNotice("Сначала сохраните файл (Ctrl+S): иначе откат потеряет несохранённые правки");
+          showNotice("Сначала сохраните файл (Ctrl+S): иначе откат потеряет несохранённые правки", false, "warning");
           return;
         }
         if (hunkBusyRef.current) return;
@@ -1984,10 +1970,10 @@ window.__ModuleLoader__.load({
             body: JSON.stringify({ path }),
           });
           const data = await res.json().catch(() => ({}));
-          if (!res.ok || data.ok === false) showNotice("Отклонить не удалось: " + (data.error || ("HTTP " + res.status)));
+          if (!res.ok || data.ok === false) showNotice("Отклонить не удалось: " + (data.error || ("HTTP " + res.status)), false, "warning");
           else showNotice(null);
         } catch (e) {
-          showNotice("Отклонить не удалось: " + (e?.message || String(e)));
+          showNotice("Отклонить не удалось: " + (e?.message || String(e)), false, "warning");
         } finally {
           setHunksBusy(false);
         }
@@ -2092,7 +2078,7 @@ window.__ModuleLoader__.load({
         const path = openPathRef.current;
         if (!path) return;
         if (openBuffersRef.current.has(path)) {
-          showNotice("Сначала сохраните файл (Ctrl+S): иначе в индекс уйдёт версия с диска, а не то, что в редакторе");
+          showNotice("Сначала сохраните файл (Ctrl+S): иначе в индекс уйдёт версия с диска, а не то, что в редакторе", false, "warning");
           return;
         }
         if (hunkBusyRef.current) return;
@@ -2105,14 +2091,14 @@ window.__ModuleLoader__.load({
           });
           const data = await res.json().catch(() => ({}));
           if (!res.ok || data.ok === false) {
-            showNotice("В индекс не удалось: " + (data.error || ("HTTP " + res.status)));
+            showNotice("В индекс не удалось: " + (data.error || ("HTTP " + res.status)), false, "warning");
             console.warn("[bsl] в индекс — ошибка", { path, status: res.status, data });
             return;
           }
           // Тишина в ответ на нажатие читается как поломка кнопки: называем
           // причину словами и всегда оставляем след в консоли.
           console.info("[bsl] в индекс", { path, ...data });
-          showNotice(stageReasonText(data));
+          showNotice(stageReasonText(data), false, stageTone(data));
           if (!data.staged && !data.untracked) return; // менять нечего
           await refreshGitDecorationsRef.current?.(path);
           // Новый файл уходит в индекс целиком: отмечаем его просмотренным,
@@ -2120,7 +2106,7 @@ window.__ModuleLoader__.load({
           if (data.untracked) await acceptAllHunks();
           refreshGit();
         } catch (e) {
-          showNotice("В индекс не удалось: " + (e?.message || String(e)));
+          showNotice("В индекс не удалось: " + (e?.message || String(e)), false, "warning");
         } finally {
           setHunksBusy(false);
         }
@@ -2135,16 +2121,16 @@ window.__ModuleLoader__.load({
           const res = await fetch("/bsl/stage-all", { method: "POST" });
           const data = await res.json().catch(() => ({}));
           if (!res.ok || data.ok === false) {
-            showNotice("В индекс не удалось: " + (data.error || ("HTTP " + res.status)));
+            showNotice("В индекс не удалось: " + (data.error || ("HTTP " + res.status)), false, "warning");
             return;
           }
           console.info("[bsl] в индекс (все изменённые файлы)", { ...data });
-          showNotice(stageAllReasonText(data));
+          showNotice(stageAllReasonText(data), false, stageTone(data));
           const p = openPathRef.current;
           if (p) await refreshGitDecorationsRef.current?.(p);
           refreshGit();
         } catch (e) {
-          showNotice("В индекс не удалось: " + (e?.message || String(e)));
+          showNotice("В индекс не удалось: " + (e?.message || String(e)), false, "warning");
         } finally {
           setStageAllBusy(false);
           setHunksBusy(false);
@@ -2189,7 +2175,7 @@ window.__ModuleLoader__.load({
           setCommitOpen(false);
           setCommitMsg("");
           setCommitFiles([]);
-          showNotice("Закоммичено: " + (data.summary || (data.files + " файлов")));
+          showNotice("Закоммичено: " + (data.summary || (data.files + " файлов")), false, "success");
           const p = openPathRef.current;
           if (p) await refreshGitDecorationsRef.current?.(p);
           refreshGit();
@@ -2359,153 +2345,15 @@ window.__ModuleLoader__.load({
       }, [gotoAnchor]);
       navigateDiffRef.current = navigateDiff;
 
-      // LSP feature wiring: once Monaco exists AND the LSP client is connected,
-      // register diagnostics/completion/hover/definition/formatting and sync
-      // edits. Runs when EITHER becomes ready — Monaco boots from CDN while the
-      // LSP server boots its JVM, so a single combined effect can't race.
-      useEffect(() => {
-        if (!monacoReady || !lspReady) return;
-        const monaco = monacoRef.current;
-        const editor = editorRef.current;
-        const lsp = lspRef.current;
-        if (!monaco || !editor || !lsp) return;
 
-        const disposables = [];
-
-        lsp.onDiagnostics = (uri, diags) => {
-          const model = monaco.editor.getModel(monaco.Uri.parse(uri));
-          if (!model) return;
-          const map = diags.map((d) => ({
-            severity: d.severity === 1 ? monaco.MarkerSeverity.Error : d.severity === 2 ? monaco.MarkerSeverity.Warning : d.severity === 3 ? monaco.MarkerSeverity.Info : monaco.MarkerSeverity.Hint,
-            message: d.message,
-            startLineNumber: d.range.start.line + 1,
-            startColumn: d.range.start.character + 1,
-            endLineNumber: d.range.end.line + 1,
-            endColumn: d.range.end.character + 1,
-          }));
-          monaco.editor.setModelMarkers(model, "bsl", map);
-        };
-
-        disposables.push(monaco.languages.registerCompletionItemProvider("bsl", {
-          triggerCharacters: [".", " "],
-          provideCompletionItems: async (model, position) => {
-            const uri = model.uri.toString();
-            const items = await lsp.request("textDocument/completion", {
-              textDocument: { uri },
-              position: { line: position.lineNumber - 1, character: position.column - 1 },
-            });
-            if (!items) return { suggestions: [] };
-            const list = Array.isArray(items) ? items : items.items;
-            return {
-              suggestions: (list || []).map((it) => ({
-                label: it.label,
-                kind: monaco.languages.CompletionItemKind.Text,
-                detail: it.detail,
-                documentation: it.documentation?.value ?? it.documentation,
-                insertText: it.insertText ?? it.label,
-              })),
-            };
-          },
-        }));
-
-        disposables.push(monaco.languages.registerHoverProvider("bsl", {
-          provideHover: async (model, position) => {
-            const uri = model.uri.toString();
-            const res = await lsp.request("textDocument/hover", {
-              textDocument: { uri },
-              position: { line: position.lineNumber - 1, character: position.column - 1 },
-            });
-            if (!res) return null;
-            const value = res.contents?.value ?? (typeof res.contents === "string" ? res.contents : "");
-            return { contents: [{ value: String(value || "") }] };
-          },
-        }));
-
-        // Go-to-definition — только по F12 (см. staticDef ниже): нативный
-        // Ctrl+клик Monaco мешает выделению/копированию, поэтому definition
-        // provider не регистрируем ни для LSP, ни для статики.
-        disposables.push(monaco.languages.registerReferenceProvider("bsl", {
-          provideReferences: async (model, position, context) => {
-            const uri = model.uri.toString();
-            const refs = await lsp.request("textDocument/references", {
-              textDocument: { uri },
-              position: { line: position.lineNumber - 1, character: position.column - 1 },
-              context: { includeDeclaration: !!context?.includeDeclaration },
-            });
-            return (refs || []).map((r) => ({
-              uri: monaco.Uri.parse(r.uri),
-              range: new monaco.Range(r.range.start.line + 1, r.range.start.character + 1, r.range.end.line + 1, r.range.end.character + 1),
-            }));
-          },
-        }));
-
-        disposables.push(monaco.languages.registerDocumentHighlightProvider("bsl", {
-          provideDocumentHighlights: async (model, position) => {
-            const uri = model.uri.toString();
-            const res = await lsp.request("textDocument/documentHighlight", {
-              textDocument: { uri },
-              position: { line: position.lineNumber - 1, character: position.column - 1 },
-            });
-            return (res || []).map((h) => ({
-              range: new monaco.Range(h.range.start.line + 1, h.range.start.character + 1, h.range.end.line + 1, h.range.end.character + 1),
-              kind: h.kind === 1 ? monaco.languages.DocumentHighlightKind.Text : h.kind === 2 ? monaco.languages.DocumentHighlightKind.Read : monaco.languages.DocumentHighlightKind.Write,
-            }));
-          },
-        }));
-
-        disposables.push(monaco.languages.registerDocumentFormattingEditProvider("bsl", {
-          provideDocumentFormattingEdits: async (model) => {
-            const uri = model.uri.toString();
-            const edits = await lsp.request("textDocument/formatting", {
-              textDocument: { uri },
-              options: { tabSize: 4, insertSpaces: true },
-            });
-            return (edits || []).map((e) => ({
-              range: new monaco.Range(e.range.start.line + 1, e.range.start.character + 1, e.range.end.line + 1, e.range.end.character + 1),
-              text: e.newText,
-            }));
-          },
-        }));
-
-        // didChange (full sync, debounced)
-        let changeTimer = null;
-        disposables.push(editor.onDidChangeModelContent(() => {
-          const model = editor.getModel();
-          const uri = model.uri.toString();
-          clearTimeout(changeTimer);
-          changeTimer = setTimeout(() => {
-            lsp.notify("textDocument/didChange", {
-              textDocument: { uri, version: model.getVersionId() },
-              contentChanges: [{ text: model.getValue() }],
-            });
-            refreshGitDecorations();
-          }, 400);
-        }));
-
-        // A file may already be open (opened before the LSP finished booting) —
-        // sync it to the server now.
-        const model = editor.getModel();
-        if (model && /^file:/.test(model.uri.toString())) {
-          lsp.notify("textDocument/didOpen", {
-            textDocument: { uri: model.uri.toString(), languageId: "bsl", version: 1, text: model.getValue() },
-          });
-        }
-
-        return () => {
-          clearTimeout(changeTimer);
-          disposables.forEach((d) => { if (d && typeof d.dispose === "function") d.dispose(); });
-        };
-      }, [monacoReady, lspReady]);
-
-      // Static go-to-definition (F12) via the metadata model — active when LSP
-      // is off/unavailable. Exact resolution for «[Коллектор.]Модуль.Метод»,
+      // Переход к определению (F12) по модели метаданных. Точное разрешение
+      // для «[Коллектор.]Модуль.Метод»,
       // otherwise a name-wide search; repeated F12 cycles through candidates.
       useEffect(() => {
         if (!monacoReady || !monacoRef.current || !editorRef.current) return;
         const monaco = monacoRef.current;
         const editor = editorRef.current;
         const staticDef = async (model, position) => {
-          if (lspRef.current) return null; // LSP provider handles it
           try {
             // F12 осмыслен только для BSL: в XML/.md определений нет, и раньше
             // это выглядело как «клавиша не работает» без единого сообщения.
@@ -2563,29 +2411,6 @@ window.__ModuleLoader__.load({
             const m = ed.getModel();
             const pos = ed.getPosition();
             if (!m || !pos) return;
-            if (lspRef.current) {
-              // LSP-ветка: прямой запрос к языковому серверу.
-              lspRef.current.request("textDocument/definition", {
-                textDocument: { uri: m.uri.toString() },
-                position: { line: pos.lineNumber - 1, character: pos.column - 1 },
-              }).then((res) => {
-                if (!res) return;
-                const loc = Array.isArray(res) ? res[0] : res;
-                if (!loc) return;
-                suppressViewRestoreRef.current = true;
-                openFile(decodeURIComponent((/^file:\/\/(?:\/)?(.+)$/.exec(String(loc.uri)) || [])[1] || String(loc.uri)))
-                  .then(() => {
-                    const e2 = editorRef.current;
-                    if (e2) {
-                      e2.setPosition({ lineNumber: loc.range.start.line + 1, column: loc.range.start.character + 1 });
-                      e2.revealPositionInCenter({ lineNumber: loc.range.start.line + 1, column: loc.range.start.character + 1 });
-                    }
-                  })
-                  .catch(() => {})
-                  .finally(() => { suppressViewRestoreRef.current = false; });
-              }).catch(() => {});
-              return;
-            }
             staticDef(m, pos);
           });
         }
@@ -2624,7 +2449,7 @@ window.__ModuleLoader__.load({
       }, [loadDir, refreshGit]);
       useEffect(() => {
         if (cfg) refreshGit();
-      }, [cfg?.lspEnabled]); // eslint-disable-line react-hooks/exhaustive-deps
+      }, [cfg]); // eslint-disable-line react-hooks/exhaustive-deps
 
       // Restore the previously open file + caret after Monaco is ready.
       const restoreDoneRef = useRef(false);
@@ -2692,9 +2517,17 @@ window.__ModuleLoader__.load({
       // and scroll it into view so its nested files are one click away.
       const reveal = useCallback(async (fullPath) => {
         setSearch("");
-        let rel = fullPath.replace(/\\/g, "/");
-        const r = (rootPath || "").replace(/\\/g, "/");
-        if (rel.toLowerCase().startsWith(r.toLowerCase())) rel = rel.slice(r.length).replace(/^\/+/, "");
+        // Сравниваем пути в одной форме: openPath приходит с прямыми слешами,
+        // а строки дерева собраны joinPath с обратными — иначе префикс корня не
+        // совпадает и папки раскрываются от «D:».
+        const target = normPath(fullPath);
+        const rootNorm = normPath(rootPath).replace(/\/+$/, "");
+        let rel = target;
+        if (rootNorm && target.toLowerCase().startsWith(rootNorm.toLowerCase() + "/")) {
+          rel = target.slice(rootNorm.length + 1);
+        } else if (rootNorm && target.toLowerCase().startsWith(rootNorm.toLowerCase())) {
+          rel = target.slice(rootNorm.length).replace(/^\/+/, "");
+        }
         const segs = rel.split("/").filter(Boolean);
         let current = rootPath;
         const newExpanded = new Set(expanded);
@@ -2710,24 +2543,175 @@ window.__ModuleLoader__.load({
           current = dirPath;
         }
         setExpanded(newExpanded);
-        setHighlightPath(fullPath);
+        // Подсветка и прокрутка ищут путь в том виде, в каком он у строк дерева.
+        const treePath = segs.length ? joinPath(current, segs[segs.length - 1]) : current;
+        setHighlightPath(treePath);
+        return treePath;
       }, [rootPath, expanded, children, loadDir]);
+
+      // Поставить строку дерева по центру видимой области.
+      const centerRow = (el) => {
+        const body = treeBodyRef.current;
+        if (!body || !el) return;
+        const rect = el.getBoundingClientRect();
+        const box = body.getBoundingClientRect();
+        const offset = body.scrollTop + (rect.top - box.top) - (box.height - rect.height) / 2;
+        body.scrollTo({ top: Math.max(0, offset), behavior: "smooth" });
+      };
+
+      const centerPathInTree = (fullPath) => {
+        const body = treeBodyRef.current;
+        if (!body || !fullPath) return false;
+        const el = [...body.querySelectorAll("[data-path]")].find((node) => node.dataset.path === fullPath);
+        if (!el) return false;
+        centerRow(el);
+        return true;
+      };
+
+      // Escape закрывает меню, как в обычных приложениях.
+      useEffect(() => {
+        if (!codeMenu) return undefined;
+        const onKey = (event) => {
+          if (event.key === "Escape") setCodeMenu(null);
+        };
+        window.addEventListener("keydown", onKey, true);
+        return () => window.removeEventListener("keydown", onKey, true);
+      }, [codeMenu]);
+
+      // Где открытый файл — в том дереве, которое сейчас на экране. В метаданных
+      // нужный лист может быть уже отрисован: центрируем его. Если его там нет,
+      // переключаемся на «Файлы»: там файл найдётся всегда.
+      const showInTree = async () => {
+        const target = openPathRef.current || openPath;
+        if (!target) {
+          showNotice("Сначала откройте файл", false, "warning");
+          return;
+        }
+        if (mode === "meta") {
+          const body = treeBodyRef.current;
+          const same =
+            body &&
+            [...body.querySelectorAll("[data-meta-path]")].find(
+              (node) => node.dataset.metaPath && normPath(node.dataset.metaPath) === normPath(target),
+            );
+          if (same) {
+            setMetaHighlight(same.dataset.metaPath);
+            centerRow(same);
+            return;
+          }
+          setMode("files");
+          await new Promise((resolve) => setTimeout(resolve, 80));
+        }
+        const treePath = await reveal(target);
+        setTimeout(() => centerPathInTree(treePath), 120);
+      };
+
+      // Путь модуля относительно корня проекта — в буфер обмена.
+      const copyModulePath = async () => {
+        const model = modelRef.current;
+        if (!model) return;
+        const full = (model.uri.fsPath || model.uri.path || "").replace(/\\/g, "/").replace(/^\/+/, "");
+        const root = (rootPathRef.current || "").replace(/\\/g, "/").replace(/^\/+/, "");
+        const rel =
+          root && full.toLowerCase().startsWith(root.toLowerCase()) ? full.slice(root.length).replace(/^\/+/, "") : full;
+        try {
+          await navigator.clipboard.writeText(rel);
+          showNotice("Путь скопирован: " + rel, false, "success");
+        } catch {
+          showNotice("Буфер обмена недоступен", false, "warning");
+        }
+      };
+
+      const runEditorAction = (id) => {
+        const ed = editorRef.current;
+        setCodeMenu(null);
+        if (!ed) return;
+        ed.trigger("menu", id, null);
+        ed.focus();
+      };
+
+      const referenceSelection = () => {
+        const ed = editorRef.current;
+        const model = modelRef.current;
+        const sel = ed && ed.getSelection();
+        setCodeMenu(null);
+        if (!sel || sel.isEmpty() || !model) return;
+        const full = (model.uri.fsPath || model.uri.path || "").replace(/\\/g, "/").replace(/^\/+/, "");
+        let rel = full;
+        const r = (rootPathRef.current || "").replace(/\\/g, "/").replace(/^\/+/, "");
+        if (r && rel.toLowerCase().startsWith(r.toLowerCase())) rel = rel.slice(r.length).replace(/^\/+/, "");
+        const a = sel.startLineNumber;
+        const b = sel.endLineNumber;
+        sendToChat(sessionId, rel + (a === b ? ":" + a : ":" + a + "-" + b));
+      };
+
+      const codeMenuItem = (label, hint, onSelect) =>
+        jsxs("div", {
+          className: "dsh-bsl-menu-item",
+          onClick: onSelect,
+          style: {
+            display: "flex", alignItems: "center", gap: 12, padding: "6px 10px",
+            borderRadius: 6, cursor: "pointer", whiteSpace: "nowrap",
+          },
+          children: [
+            jsx("span", { style: { flex: 1 }, children: label }),
+            hint ? jsx("span", { style: { opacity: 0.45, fontSize: 11 }, children: hint }) : null,
+          ],
+        });
+
+      const codeMenuSeparator = (key) =>
+        jsx("div", {
+          key,
+          style: { height: 1, margin: "4px 6px", background: "var(--dsw-alias-hairline, rgba(127,127,127,.25))" },
+        });
+
+      // Меню по правой кнопке: свои подписи по-русски вместо встроенных английских.
+      const codeMenuItems = () => {
+        const ed = editorRef.current;
+        const selection = ed && ed.getSelection();
+        const hasSelection = Boolean(selection && !selection.isEmpty());
+        return [
+          codeMenuItem("Вырезать", "Ctrl+X", () => runEditorAction("editor.action.clipboardCutAction")),
+          codeMenuItem("Копировать", "Ctrl+C", () => runEditorAction("editor.action.clipboardCopyAction")),
+          codeMenuItem("Вставить", "Ctrl+V", () => runEditorAction("editor.action.clipboardPasteAction")),
+          codeMenuSeparator("s1"),
+          codeMenuItem("Скопировать путь модуля", "", () => { setCodeMenu(null); copyModulePath(); }),
+          hasSelection ? codeMenuItem("Добавить к обсуждению", "", referenceSelection) : null,
+          codeMenuItem("Показать в дереве", "", () => { setCodeMenu(null); showInTree(); }),
+        ];
+      };
 
       // Мост для перехватчика openPath: обновляется при изменении колбэков,
       // чистится при размонтировании. При монтировании применяется очередь
       // pendingOpens — открытия из чата, пришедшие, когда Editor был размонтирован.
+      // Переход на строку: модель уже открыта, остаётся поставить курсор и
+      // прокрутить так, чтобы строка была по центру.
+      const goToLine = useCallback((line, column) => {
+        const ed = editorRef.current;
+        const model = modelRef.current;
+        if (!ed || !model || !line) return;
+        const total = model.getLineCount();
+        const target = Math.min(Math.max(1, Math.round(line)), Math.max(1, total));
+        const col = Math.min(Math.max(1, Math.round(column || 1)), 400);
+        ed.setPosition({ lineNumber: target, column: col });
+        ed.revealPositionInCenter({ lineNumber: target, column: col });
+        ed.focus();
+      }, []);
+
       useEffect(() => {
-        editorBridge = { openFile, reveal, ready: monacoReady, setTitle: setRootTitle };
+        editorBridge = { openFile, reveal, goToLine, ready: monacoReady, setTitle: setRootTitle };
         if (monacoReady && pendingOpens.length) {
           const queue = pendingOpens;
           pendingOpens = [];
-          for (const p of queue.slice(-5)) {
-            openFile(p);
-            if (typeof reveal === "function") reveal(p);
+          for (const item of queue.slice(-5)) {
+            const target = typeof item === "string" ? { path: item } : item;
+            openFile(target.path);
+            if (typeof reveal === "function") reveal(target.path);
+            if (target.line) setTimeout(() => editorBridge && editorBridge.goToLine && editorBridge.goToLine(target.line, target.column), 150);
           }
         }
         return () => { editorBridge = null; };
-      }, [openFile, reveal, monacoReady]);
+      }, [openFile, reveal, goToLine, monacoReady]);
 
       // ── Metadata tree (1C): lazy load + expand/collapse ────────────────
       const gitFilterRef = useRef(gitFilter);
@@ -2795,9 +2779,9 @@ window.__ModuleLoader__.load({
             setTreeError("");
             await refreshGit(true);
           }
-          showNotice("Дерево обновлено");
+          showNotice("Дерево обновлено", false, "success");
         } catch (e) {
-          showNotice("Обновить дерево не удалось: " + (e?.message || String(e)));
+          showNotice("Обновить дерево не удалось: " + (e?.message || String(e)), false, "warning");
         } finally {
           setRefreshBusy(false);
         }
@@ -2986,8 +2970,11 @@ window.__ModuleLoader__.load({
                   padding: "0 8px",
                   paddingLeft: depth * 22 + 6,
                   display: "flex",
-                  background: full === highlightPath ? "var(--dsw-alias-interactive-bg-hover)" : undefined,
-                  boxShadow: full === highlightPath ? "inset 2px 0 0 var(--dsw-alias-state-business-primary)" : undefined,
+                  background:
+                    full === highlightPath
+                      ? "color-mix(in srgb, var(--dsw-alias-state-business-primary) 16%, transparent)"
+                      : undefined,
+                  boxShadow: full === highlightPath ? "inset 3px 0 0 var(--dsw-alias-state-business-primary)" : undefined,
                 },
                 children: [
                   isDir
@@ -3219,7 +3206,7 @@ window.__ModuleLoader__.load({
           const name = rel.slice(rel.lastIndexOf("/") + 1);
           return jsxs("div", {
             className: "dsh-bsl-row",
-            onClick: () => (deleted ? showNotice("Файл удалён из рабочего дерева: " + rel) : openFile(full)),
+            onClick: () => (deleted ? showNotice("Файл удалён из рабочего дерева: " + rel, false, "success") : openFile(full)),
             title: full + (deleted ? " (удалён)" : "") + "  ·  " + st,
             style: {
               boxSizing: "border-box", width: "100%", maxWidth: "100%", height: 34,
@@ -3285,7 +3272,7 @@ window.__ModuleLoader__.load({
               // Empty editor with a centered notice — no floating popup.
               if (modelRef.current) { modelRef.current.dispose?.(); modelRef.current = null; }
               if (editorRef.current) editorRef.current.setModel(null);
-              showNotice("Модуль «" + item.label + "» не найден.\nОткройте XML правой кнопкой мыши.");
+              showNotice("Модуль «" + item.label + "» не найден.\nОткройте XML правой кнопкой мыши.", false, "warning");
               setMetaHighlight(nodeId);
             }
           : undefined;
@@ -3353,9 +3340,7 @@ window.__ModuleLoader__.load({
       };
 
       return jsxs("div", { ref: rootRef, "data-conversation-composer-overlay": "", style: { position: "relative", display: "flex", flexDirection: "column", height: "100%", minHeight: 0, minWidth: 0, width: "100%", background: "var(--dsw-alias-bg-base)", overflow: "hidden" }, children: [
-        // Tab bar — replaces the old LSP status strip: one tab per open file,
         // unsaved-dot + close button per tab, global save button on the right.
-        // LSP status moved to title tooltips (Settings → 1С-редактор).
         jsx("div", {
           style: {
             flexShrink: 0,
@@ -3502,6 +3487,20 @@ window.__ModuleLoader__.load({
               jsx("div", { style: { flex: 1, minWidth: 0, fontSize: 12, opacity: 0.7, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }, children: mode === "meta"
                 ? (metaInfo?.ok ? (metaInfo.configName || "Конфигурация") + " · " + (META_FORMAT_LABEL[metaInfo.format] || metaInfo.format) : "Метаданные 1С")
                 : (rootTitle || "Проект") }),
+              // Где открытый файл в дереве: раскрывает папки и прокручивает к нему.
+              jsx("button", {
+                onClick: () => showInTree(),
+                title: "Показать открытый файл в дереве",
+                style: {
+                  flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center",
+                  width: 20, height: 20, border: "none", borderRadius: 6,
+                  cursor: "pointer", background: "transparent", color: "#8a94a6", padding: 0,
+                },
+                children: jsx("svg", { width: 13, height: 13, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 2.2, strokeLinecap: "round", strokeLinejoin: "round", children: [
+                  jsx("circle", { cx: 12, cy: 12, r: 3 }),
+                  jsx("path", { d: "M12 2v3M12 19v3M2 12h3M19 12h3" }),
+                ] }),
+              }),
               // Перечитать папку с диска. Без этой кнопки свежий файл появлялся
               // только в новой сессии: листинги каталогов кэшируются, а за папкой
               // никто не следит.
@@ -3574,30 +3573,44 @@ window.__ModuleLoader__.load({
           className: "dsh-bsl-resizer",
           style: { width: 4, flexShrink: 0, cursor: "col-resize", minHeight: 0 },
         }),
-                jsx("div", { ref: containerRef, style: { flex: 1, minWidth: 0, position: "relative" }, children: [
+                jsx("div", {
+                  ref: containerRef,
+                  style: { flex: 1, minWidth: 0, position: "relative" },
+                  // Перехватываем в фазе захвата: Monaco тоже слушает contextmenu
+                  // и мог бы погасить событие до нас.
+                  onContextMenuCapture: (event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    setCodeMenu({ x: event.clientX, y: event.clientY });
+                  },
+                  children: [
           !monacoReady ? jsx("div", { style: { padding: 16, opacity: 0.6, fontSize: 13, whiteSpace: "pre-wrap" }, children: monacoError ? "Ошибка загрузки редактора:\n" + monacoError : "Загрузка редактора…" }) : null,
           editorNotice ? (
             // Обе подсказки стоят сверху, под полосой вкладок: по центру поверх кода
             // они закрывали ту самую строку, к которой относились. Появляются и
             // затухают плавно. Обычная гаснет сама (NOTICE_MS) и закрывается
-            // крестиком; карточка «Файл изменён на диске» с кнопкой — ждёт решения
-            // человека.
+            // крестиком; карточка «Файл изменён на диске» с действием — ждёт
+            // решения человека. Действие — синим текстом в строку, как в тосте DSH.
             noticeSticky
               ? jsx("div", { className: noticeLeaving ? "bsl-notice bsl-notice-leaving" : "bsl-notice", children:
                   jsxs("span", { className: "bsl-notice-pill", children: [
-                    jsx("span", { children: editorNotice }),
-                    jsx("button", {
-                      onClick: () => externalReloadRef.current?.(),
-                      style: { border: "none", borderRadius: 6, padding: "3px 12px", cursor: "pointer", background: "var(--dsw-alias-state-business-primary, #3964fe)", color: "#fff", font: "var(--dsw-font-s-14)" },
-                      children: "Перезагрузить с диска",
-                    }),
-                    jsx("span", { onClick: () => closeNotice(), title: "Закрыть", style: NOTICE_CLOSE_CSS, children: "✕" }),
+                    noticeIconElement(noticeTone),
+                    jsxs("span", { className: "bsl-notice-text", children: [
+                      editorNotice,
+                      jsx("button", {
+                        className: "bsl-notice-action",
+                        onClick: () => externalReloadRef.current?.(),
+                        children: "Перезагрузить с диска",
+                      }),
+                    ] }),
+                    jsx("span", { className: "bsl-notice-close", onClick: () => closeNotice(), title: "Закрыть", children: "✕" }),
                   ] })
                 })
               : jsx("div", { className: noticeLeaving ? "bsl-notice bsl-notice-leaving" : "bsl-notice", children:
                   jsxs("span", { className: "bsl-notice-pill", children: [
-                    jsx("span", { children: editorNotice }),
-                    jsx("span", { onClick: () => closeNotice(), title: "Закрыть", style: NOTICE_CLOSE_CSS, children: "✕" }),
+                    noticeIconElement(noticeTone),
+                    jsx("span", { className: "bsl-notice-text", children: editorNotice }),
+                    jsx("span", { className: "bsl-notice-close", onClick: () => closeNotice(), title: "Закрыть", children: "✕" }),
                   ] })
                 })
           ) : null,
@@ -3627,6 +3640,35 @@ window.__ModuleLoader__.load({
             ],
           }),
         ]}) : null,
+        codeMenu
+          ? jsxs(React.Fragment, {
+              children: [
+                jsx("div", {
+                  style: { position: "fixed", inset: 0, zIndex: 2147482900, background: "transparent" },
+                  onMouseDown: () => setCodeMenu(null),
+                  onContextMenu: (event) => { event.preventDefault(); setCodeMenu(null); },
+                }),
+                jsx("div", {
+                  onMouseDown: (event) => event.stopPropagation(),
+                  style: {
+                    position: "fixed",
+                    left: Math.min(codeMenu.x, window.innerWidth - 250),
+                    top: Math.min(codeMenu.y, window.innerHeight - 340),
+                    minWidth: 230,
+                    zIndex: 2147482901,
+                    background: "var(--dsw-alias-bg-layer-2)",
+                    border: "1px solid var(--dsw-alias-border-l2)",
+                    borderRadius: 10,
+                    boxShadow: "0 8px 30px rgba(0,0,0,.45)",
+                    padding: 4,
+                    font: "var(--dsw-font-s-14)",
+                    color: "var(--dsw-alias-label-primary)",
+                  },
+                  children: codeMenuItems(),
+                }),
+              ],
+            })
+          : null,
       ]});
     }
 
@@ -3653,7 +3695,7 @@ window.__ModuleLoader__.load({
     // single config source is the host (/bsl/config, persisted on save).
     function PluginSettingsSection() {
       const [cfg, setCfg] = React.useState(null);
-      const [form, setForm] = React.useState({ lspEnabled: false, serverPort: 8025, serverBin: "", interceptChatOpen: true, gitPath: "", gitReadTimeoutSec: 300 });
+      const [form, setForm] = React.useState({ interceptChatOpen: true, gitPath: "", gitReadTimeoutSec: 300 });
       const [saved, setSaved] = React.useState(false);
       React.useEffect(() => {
         let alive = true;
@@ -3690,16 +3732,16 @@ window.__ModuleLoader__.load({
         }
       };
       React.useEffect(() => {
-        if (cfg) setForm({ lspEnabled: cfg.lspEnabled !== false, serverPort: cfg.serverPort || 8025, serverBin: cfg.serverBin || "", interceptChatOpen: cfg.interceptChatOpen !== false, gitPath: cfg.gitPath || "", gitReadTimeoutSec: cfg.gitReadTimeoutSec || 300 });
+        if (cfg) setForm({ interceptChatOpen: cfg.interceptChatOpen !== false, gitPath: cfg.gitPath || "", gitReadTimeoutSec: cfg.gitReadTimeoutSec || 300 });
       }, [cfg]);
       const save = async () => {
         try {
           await fetchJson("/bsl/config-save", {
             method: "POST",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({ lspEnabled: form.lspEnabled, serverPort: form.serverPort, serverBin: form.serverBin, interceptChatOpen: form.interceptChatOpen, gitPath: form.gitPath, gitReadTimeoutSec: Number(form.gitReadTimeoutSec) || 300 }),
+            body: JSON.stringify({ interceptChatOpen: form.interceptChatOpen, gitPath: form.gitPath, gitReadTimeoutSec: Number(form.gitReadTimeoutSec) || 300 }),
           });
-          setCfg((c) => ({ ...(c || {}), lspEnabled: form.lspEnabled, serverPort: form.serverPort, serverBin: form.serverBin, interceptChatOpen: form.interceptChatOpen, gitPath: form.gitPath, gitReadTimeoutSec: Number(form.gitReadTimeoutSec) || 300 }));
+          setCfg((c) => ({ ...(c || {}), interceptChatOpen: form.interceptChatOpen, gitPath: form.gitPath, gitReadTimeoutSec: Number(form.gitReadTimeoutSec) || 300 }));
           setSaved(true);
           setTimeout(() => setSaved(false), 2000);
         } catch (e) {
@@ -3708,24 +3750,10 @@ window.__ModuleLoader__.load({
       };
       const inputStyle = { boxSizing: "border-box", width: "100%", height: 28, padding: "0 8px", borderRadius: 6, border: "1px solid var(--dsw-alias-border-l2)", background: "var(--dsw-alias-bg-base)", color: "inherit", font: "var(--dsw-font-s-14)" };
       return jsxs("div", { style: { display: "flex", flexDirection: "column", gap: 12, maxWidth: 420 }, children: [
-        jsx("div", { style: { opacity: 0.7 }, children: "1С-Редактор кода: файловое дерево, метаданные, Monaco + bsl-language-server" }),
-        jsxs("label", { style: { display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }, children: [
-          jsx("input", { type: "checkbox", checked: form.lspEnabled, onChange: (e) => setForm((f) => ({ ...f, lspEnabled: e.target.checked })) }),
-          "LSP (диагностика, автодополнение, переходы)",
-        ]}),
+        jsx("div", { style: { opacity: 0.7 }, children: "1С-Редактор кода: файловое дерево, метаданные, Monaco" }),
         jsxs("label", { style: { display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }, children: [
           jsx("input", { type: "checkbox", checked: form.interceptChatOpen, onChange: (e) => setForm((f) => ({ ...f, interceptChatOpen: e.target.checked })) }),
           "Перехватывать открытие файлов из чата",
-        ]}),
-        jsxs("label", { style: { display: "block" }, children: [
-          jsx("div", { style: { marginBottom: 4, opacity: 0.7 }, children: "Порт сервера" }),
-          jsx("input", { type: "number", value: form.serverPort, onChange: (e) => setForm((f) => ({ ...f, serverPort: Number(e.target.value) || 8025 })), style: inputStyle }),
-        ]}),
-        jsxs("label", { style: { display: "block" }, children: [
-          jsx("div", { style: { marginBottom: 4, opacity: 0.7 }, children: "Путь к bsl-language-server.exe" }),
-          jsx("input", { type: "text", value: form.serverBin, onChange: (e) => setForm((f) => ({ ...f, serverBin: e.target.value })), placeholder: "(пусто = стандартное место установки)", style: inputStyle }),
-          jsx("div", { style: { marginTop: 3, opacity: 0.55, fontSize: 11, lineHeight: 1.4 }, children: "Укажите полный путь к exe, если сервер установлен не туда, где ожидается. Стандартное место после установки bsl-language-server_win.zip:" }),
-          jsx("code", { style: { display: "block", marginTop: 2, opacity: 0.7, fontSize: 11, whiteSpace: "pre-wrap", wordBreak: "break-all" }, children: "%LOCALAPPDATA%\\Programs\\bsl-language-server\\bsl-language-server\\bsl-language-server.exe" }),
         ]}),
         // Git: диффы, индикаторы изменений, кнопки «В индекс» и «Коммит»
         // работают только через него. Рядом с состоянием — поле пути: если
@@ -3777,7 +3805,6 @@ window.__ModuleLoader__.load({
         jsx("div", { style: { display: "flex", alignItems: "center", gap: 10 }, children: [
           jsx("button", { onClick: save, style: { height: 28, padding: "0 16px", border: "none", borderRadius: 8, cursor: "pointer", background: "var(--dsw-alias-state-business-primary, #3964fe)", color: "#fff", font: "var(--dsw-font-s-14)" }, children: "Сохранить" }),
           saved ? jsx("span", { style: { color: "#4caf50", fontSize: 12 }, children: "Сохранено" }) : null,
-          jsx("span", { style: { opacity: 0.6, fontSize: 11 }, children: "Соединение LSP обновится при открытии вкладки редактора" }),
         ]}),
       ]});
     }
@@ -3887,15 +3914,20 @@ window.__ModuleLoader__.load({
       // Открытие в нашем редакторе. Editor может быть размонтирован (активна
       // вкладка чата) — тогда путь ждёт в pendingOpens и применяется при
       // монтировании.
-      const openInEditor = (target) => {
+      const openInEditor = (filePath, line, column) => {
         const bridge = editorBridge;
+        const jump = () => {
+          const live = editorBridge;
+          if (line && live && typeof live.goToLine === "function") live.goToLine(line, column);
+        };
         if (bridge && typeof bridge.openFile === "function") {
-          bridge.openFile(target);
-          if (typeof bridge.reveal === "function") bridge.reveal(target);
+          bridge.openFile(filePath);
+          if (typeof bridge.reveal === "function") bridge.reveal(filePath);
+          if (line) setTimeout(jump, 150);
           setTimeout(switchToEditorTab, 80);
           return true;
         }
-        pendingOpens.push(target);
+        pendingOpens.push(line ? { path: filePath, line, column } : filePath);
         switchToEditorTab();
         return true;
       };
@@ -3903,10 +3935,14 @@ window.__ModuleLoader__.load({
       const takeOver = async (rawPath, cwdOverride) => {
         if (!interceptOn) return false;
         const raw = String(rawPath ?? "").trim();
-        if (!raw || isFolderReveal(raw) || !wantsChatOpen(raw)) return false;
-        const target = await resolveChatPath(raw, cwdOverride || sessionCwd());
+        if (!raw || isFolderReveal(raw)) return false;
+        // Место замечания может приехать хвостом адреса — отделяем до проверки
+        // существования файла, иначе путь с «:832» не найдётся.
+        const spec = splitLineSpec(stripStrayRoot(raw));
+        if (!spec.path || !wantsChatOpen(spec.path)) return false;
+        const target = await resolveChatPath(spec.path, cwdOverride || sessionCwd());
         if (!target) return false;
-        return openInEditor(target);
+        return openInEditor(target, spec.line, spec.column);
       };
       // Конверт remote-вызова: ChatView проверяет result.ok и на провале
       // показывает диалог ошибки — успешный перехват обязан вернуть его же.
@@ -3985,6 +4021,24 @@ window.__ModuleLoader__.load({
         });
         remoteArmed = { svc, dispose };
       };
+      // Другие плагины (например, панель анализа кода) просят открыть файл на
+      // строке. Событие в окне надёжнее общего openPath: там хвост «:строка»
+      // может быть отброшен обработчиком, который о нём не знает.
+      const onOpenAt = (event) => {
+        const detail = (event && event.detail) || {};
+        const raw = String(detail.path || "").trim();
+        if (!raw) return;
+        const spec = splitLineSpec(stripStrayRoot(raw));
+        Promise.resolve(resolveChatPath(spec.path, detail.cwd || sessionCwd()))
+          .then((target) => {
+            if (!target) return;
+            openInEditor(target, detail.line || spec.line, detail.column || spec.column);
+          })
+          .catch((error) => console.error("[dsh-bsl-editor] open-at", error));
+      };
+      window.addEventListener("dsh-bsl-open-at", onOpenAt);
+      chatOpenDisposers.push(() => window.removeEventListener("dsh-bsl-open-at", onOpenAt));
+
       ensureRemoteArmed();
       // TODO: см. armService — временный опрос вместо официального хука; снять,
       // когда перехват переедет на API dsh.

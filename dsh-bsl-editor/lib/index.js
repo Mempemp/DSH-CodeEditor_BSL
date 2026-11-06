@@ -1,15 +1,13 @@
 // dsh-bsl-editor — host half.
 //
-//  1. Spawns bsl-language-server in WebSocket mode (`-w`), keeps it healthy,
-//     and redirects its stdout/stderr to a log file (never the console).
-//  2. Serves the file tree + git status from the *DSH workspace* (the user's
+//  1. Serves the file tree + git status from the *DSH workspace* (the user's
 //     project), not from dsh's own install directory.
+//  2. Разбирает выгрузку конфигурации для дерева метаданных и статических
+//     переходов к определению.
 //
-// The browser half loads Monaco from a CDN and talks to the LSP server
-// directly over a native WebSocket.
+// The browser half loads Monaco from a CDN.
 import { spawn, spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, openSync, promises as fs, readFileSync, writeFileSync } from "node:fs";
-import net from "node:net";
+import { appendFileSync, existsSync, mkdirSync, promises as fs, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, relative, normalize, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,16 +17,10 @@ import { MetaModel, META_ICON_NAMES } from "./metadata.js";
 export const name = "dsh-bsl-editor";
 
 export const Config = z.object({
-  /** bsl-language-server WebSocket listen port. */
-  serverPort: z.number().default(8025),
-  /** Explicit path to bsl-language-server.exe; empty = auto-resolve. */
-  serverBin: z.string().default(""),
   /** Workspace root override; empty = the DSH workspace (project), else dsh cwd. */
   workspaceDir: z.string().default(""),
   /** File extensions treated as BSL/OS sources. */
   sourceExtensions: z.array(z.string()).default([".bsl", ".os"]),
-  /** LSP master switch; off by default — unstable on large configurations. */
-  lspEnabled: z.boolean().default(false),
   /** Intercept chat file-link clicks (remote.session.openWorkspacePath). */
   interceptChatOpen: z.boolean().default(true),
   /** Explicit path to git.exe; empty = auto-resolve (bundled copy, PATH, Git for Windows). */
@@ -43,15 +35,9 @@ export const Config = z.object({
 // webServer (HTTP routes) + workspaceRegistry (the user's DSH workspaces).
 export const inject = ["webServer", "workspaceRegistry"];
 
-const DEFAULT_BIN = join(
-  process.env.LOCALAPPDATA ?? join(homedir(), "AppData", "Local"),
-  "Programs", "bsl-language-server", "bsl-language-server", "bsl-language-server.exe",
-);
-
+// Плагин держит только свои мелкие файлы состояния: настройки вкладки,
+// откаты и отметки просмотра. Серверных логов больше нет.
 const LOG_DIR = join(process.env.LOCALAPPDATA ?? join(homedir(), "AppData", "Local"), "dsh-bsl-editor");
-const LOG_FILE = join(LOG_DIR, "server.log");
-const CONFIG_FILE = join(LOG_DIR, "bsl-language-server.json");
-// User settings saved from the in-tab settings panel (override the defaults).
 const PLUGIN_CONFIG_FILE = join(LOG_DIR, "plugin-config.json");
 
 function loadPluginOverrides() {
@@ -66,111 +52,6 @@ function loadPluginOverrides() {
 
 // Text file extensions the editor opens as text (everything else = [binary file]).
 const TEXT_EXTENSIONS = new Set([".bsl", ".os", ".md", ".markdown", ".txt", ".json", ".xml", ".yml", ".yaml", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py", ".html", ".htm", ".css", ".scss", ".less", ".sh", ".bat", ".cmd", ".ps1", ".ini", ".toml", ".cfg", ".conf", ".csv", ".log", ".sql", ".gradle", ".kt", ".java", ".cs", ".go", ".rs", ".rb", ".php", ".c", ".h", ".cpp", ".hpp", ".proto"]);
-
-/** @type {string} */
-let state = "idle";
-/** @type {string} */
-let reason = "";
-/** @type {import("node:child_process").ChildProcess | null} */
-let child = null;
-/** @type {number | null} */
-let childPid = null;
-/** @type {ReturnType<typeof setInterval> | null} */
-let healthTimer = null;
-
-function setState(next, why = "") {
-  state = next;
-  reason = why;
-}
-
-function resolveBin(config) {
-  if (config.serverBin) return config.serverBin;
-  if (existsSync(DEFAULT_BIN)) return DEFAULT_BIN;
-  return null;
-}
-
-function probePort(port, timeoutMs = 1500) {
-  return new Promise((resolve) => {
-    const socket = net.connect({ port, host: "127.0.0.1" }, () => {
-      socket.destroy();
-      resolve(true);
-    });
-    socket.setTimeout(timeoutMs, () => {
-      socket.destroy();
-      resolve(false);
-    });
-    socket.on("error", () => resolve(false));
-  });
-}
-
-// Kill the whole process tree. bsl-language-server.exe re-spawns itself
-// (launcher -> inner JVM), so child.kill() alone leaves an orphan on the port.
-function killTree() {
-  if (childPid) {
-    try {
-      spawnSync("taskkill", ["/PID", String(childPid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
-    } catch {}
-    childPid = null;
-  }
-  if (child) {
-    try { child.kill(); } catch {}
-    child = null;
-  }
-}
-
-function startServer(config, root) {
-  const bin = resolveBin(config);
-  if (!bin) {
-    setState("missing", "bsl-language-server not found — install it to " + DEFAULT_BIN);
-    return;
-  }
-  killTree();
-
-  // bsl-language-server config: `sendErrors: "never"` stops the crash-report
-  // prompt (window/showMessageRequest) that otherwise BLOCKS the initialize
-  // handshake when it can't parse a Designer-format Configuration.xml.
-  try {
-    mkdirSync(LOG_DIR, { recursive: true });
-    if (!existsSync(CONFIG_FILE)) {
-      writeFileSync(CONFIG_FILE, JSON.stringify({ language: "ru", sendErrors: "never" }, null, 2) + "\n", "utf-8");
-    }
-  } catch {}
-
-  let logFd = null;
-  try {
-    logFd = openSync(LOG_FILE, "a");
-  } catch { logFd = null; }
-
-  child = spawn(bin, ["-w", "--server.port=" + config.serverPort, "--configuration=" + CONFIG_FILE], {
-    cwd: root,
-    windowsHide: true,
-    detached: true,
-    // stdout/stderr go to a log file — never the dsh console, so the UI tab
-    // can't be flooded with Spring Boot/Tomcat logs.
-    stdio: ["ignore", logFd ?? "ignore", logFd ?? "ignore"],
-  });
-  childPid = child.pid ?? null;
-  child.on("exit", (code) => {
-    child = null;
-    childPid = null;
-    if (state !== "idle") setState("missing", "bsl-language-server exited (code " + code + ") — see " + LOG_FILE);
-  });
-  setState("starting", "waiting for bsl-language-server");
-  let attempts = 0;
-  if (healthTimer) clearInterval(healthTimer);
-  healthTimer = setInterval(async () => {
-    attempts += 1;
-    if (await probePort(config.serverPort)) {
-      clearInterval(healthTimer);
-      healthTimer = null;
-      setState("running");
-    } else if (attempts > 120) {
-      clearInterval(healthTimer);
-      healthTimer = null;
-      setState("missing", "bsl-language-server did not become healthy in 4 minutes");
-    }
-  }, 2000);
-}
 
 // --- workspace-path safety (mirrors dsh-file's resolveInside) ---
 async function resolveInside(root, requested) {
@@ -1367,7 +1248,7 @@ async function handleRefreshAll(root, _req, res) {
   json(res, 200, { ok: true });
 }
 
-// Static go-to-definition via the metadata model (F12 without LSP):
+// Статический переход к определению по модели метаданных:
 // «[Коллектор.]Модуль.Метод» resolves to the exact module; a bare method
 // name is looked up only in the currently open file.
 async function handleFindSymbol(root, url, res) {
@@ -1511,36 +1392,6 @@ export function apply(ctx, config) {
 
 
   reg({
-    kind: "exact", path: "/bsl/lsp-status",
-    handler: (_req, res) => json(res, 200, { state, reason, port: config.serverPort, logFile: LOG_FILE }),
-  });
-  reg({
-    kind: "exact", path: "/bsl/lsp-start",
-    handler: async (_req, res) => {
-      // Never spawn when LSP is disabled in settings — the client also
-      // respects this, but an old/stale client must not be able to start it.
-      if (config.lspEnabled === false) {
-        return json(res, 200, { ok: false, state: "disabled", reason: "LSP выключен в настройках", port: config.serverPort });
-      }
-      // Trust the PORT, not the cached state: an adopted server may have died
-      // since boot, leaving a stale "running" that would otherwise block a
-      // respawn forever.
-      let up = await probePort(config.serverPort);
-      if (!up) {
-        startServer(config, root);
-        // Block until the server is actually ready (JVM + Tomcat boot takes
-        // 2-10s), so the client can connect right after instead of racing.
-        const deadline = Date.now() + 30000;
-        while (state === "starting" && Date.now() < deadline) {
-          await new Promise((r) => setTimeout(r, 500));
-        }
-        up = await probePort(config.serverPort);
-      }
-      if (up) setState("running");
-      json(res, 202, { ok: up, state: up ? "running" : state, reason: up ? "" : reason, port: config.serverPort });
-    },
-  });
-  reg({
     kind: "exact", path: "/bsl/workspaces",
     handler: (_req, res) => {
       const cur = workspaces.find((w) => w.path === root);
@@ -1569,23 +1420,9 @@ export function apply(ctx, config) {
     },
   });
   reg({
-    kind: "exact", path: "/bsl/logs",
-    handler: (_req, res) => {
-      try {
-        const tail = readFileSync(LOG_FILE, "utf-8").split("\n").slice(-200).join("\n");
-        json(res, 200, { ok: true, log: tail });
-      } catch {
-        json(res, 200, { ok: false, log: "(no log yet)" });
-      }
-    },
-  });
-  reg({
     kind: "exact", path: "/bsl/config",
     handler: (_req, res) => json(res, 200, {
-      lspEnabled: config.lspEnabled,
       interceptChatOpen: config.interceptChatOpen !== false,
-      serverPort: config.serverPort,
-      serverBin: config.serverBin,
       workspaceDir: config.workspaceDir,
       sourceExtensions: config.sourceExtensions,
       gitPath: config.gitPath || "",
@@ -1601,10 +1438,7 @@ export function apply(ctx, config) {
         try {
           const patch = JSON.parse(body || "{}");
           const next = {
-            lspEnabled: patch.lspEnabled ?? config.lspEnabled,
             interceptChatOpen: patch.interceptChatOpen ?? (config.interceptChatOpen !== false),
-            serverPort: patch.serverPort ?? config.serverPort,
-            serverBin: patch.serverBin ?? config.serverBin,
             sourceExtensions: patch.sourceExtensions ?? config.sourceExtensions,
             gitPath: patch.gitPath ?? config.gitPath ?? "",
             gitReadTimeoutSec: patch.gitReadTimeoutSec ?? config.gitReadTimeoutSec ?? 300,
@@ -1716,14 +1550,5 @@ export function apply(ctx, config) {
     handler: (req, res) => handleIcon(root, new URL(req.url, "http://x"), res),
   });
 
-  // Adopt an already-running server on boot.
-  probePort(config.serverPort).then((up) => {
-    if (up) setState("running");
-  });
-
-  ctx.on("dispose", () => {
-    if (healthTimer) clearInterval(healthTimer);
-    killTree();
-    setState("idle");
-  });
+  ctx.on("dispose", () => {});
 }
