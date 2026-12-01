@@ -4205,12 +4205,12 @@ window.__ModuleLoader__.load({
       };
       // Строка из чата приходит НЕ в адресе: адрес называет файл, а место —
       // навигационный параметр ({ params: { line } }), так что один и тот же
-      // файл остаётся одной вкладкой независимо от строки.
+      // файл остаётся одной вкладкой независимо от строки. Значения не
+      // фильтруем здесь: их нормализует takeOver — иначе «832» строкой
+      // (так тоже приходит) молча терялось бы.
       const navOf = (options) => {
         const params = options && typeof options === "object" ? options.params : undefined;
-        const line = params && typeof params.line === "number" ? params.line : undefined;
-        const column = params && typeof params.column === "number" ? params.column : undefined;
-        return { line, column };
+        return params ? { line: params.line, column: params.column } : undefined;
       };
       const makeSidebarWrapper = (svc, current) => async function interceptedOpenResource(address, options) {
         try {
