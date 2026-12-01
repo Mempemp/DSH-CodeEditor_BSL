@@ -1029,6 +1029,9 @@ window.__ModuleLoader__.load({
             + ".bsl-hunk-btn--accept:hover{background:rgba(46,160,67,.18);border-color:rgba(46,160,67,.55);color:#7ee2a8}"
             + ".bsl-hunk-btn--armed{background:rgba(248,81,73,.22)!important;border-color:rgba(248,81,73,.6)!important;color:#f88f8a!important}"
             + ".bsl-git-flash{animation:bsl-git-flash-kf .6s ease-out}@keyframes bsl-git-flash-kf{from{background:rgba(255,220,90,.35)}to{background:transparent}}"
+            // Строка, на которую пришёл переход: подсветка держится дольше
+            // мигания диффа, иначе место не найти глазами.
+            + ".bsl-jump-flash{animation:bsl-jump-flash-kf 1.4s ease-out}@keyframes bsl-jump-flash-kf{0%{background:rgba(122,170,255,.34)}60%{background:rgba(122,170,255,.16)}100%{background:transparent}}"
             // Ожидание чтения: на большой выгрузке папка открывается секундами,
             // и без индикатора клик выглядел как «ничего не произошло».
             + "@keyframes bsl-spin-kf{to{transform:rotate(360deg)}}"
@@ -1379,6 +1382,14 @@ window.__ModuleLoader__.load({
       const freshOpenPathRef = useRef(null);
       const gotoAnchorRef = useRef(null);
       const syncDiffNavRef = useRef(null);
+      // Подсветка строки, на которую пришёл переход (из чата, от панели
+      // анализа, по F12): без вспышки «файл открылся» не отличить от
+      // «перешёл на строку 832».
+      const jumpFlashRef = useRef([]);
+      const jumpFlashTimerRef = useRef(null);
+      // Номер перехода. Растущее число: отложенное восстановление каретки
+      // (эффект монтирования) сравнивает своё значение и уступает переходу.
+      const jumpSeqRef = useRef(0);
 
       // Файл изменился извне (агент/внешний редактор): чистый буфер тихо
       // перечитываем, грязный — баннер с кнопкой перезагрузки.
@@ -2465,10 +2476,19 @@ window.__ModuleLoader__.load({
         if (!monacoReady || restoreDoneRef.current) return;
         const p = editorPersist.openPath;
         if (!p) { restoreDoneRef.current = true; return; }
+        // Открытие из чата «на строку» уже стоит в очереди: файл и позицию
+        // задаст она. Возврат каретки и прокрутки к прошлому месту здесь
+        // перекрыл бы переход — ровно так строка и «терялась».
+        if (pendingOpens.some((item) => typeof item !== "string" && item.line)) {
+          restoreDoneRef.current = true;
+          return;
+        }
         restoreDoneRef.current = true;
+        const seq = jumpSeqRef.current;
         openFile(p).then(() => {
           const ed = editorRef.current;
           if (!ed) return;
+          if (jumpSeqRef.current !== seq) return; // пришёл переход — не спорим с ним
           // Unsaved edits already live in the Monaco model (openFile seeds it
           // from the parked buffer), so only the caret/scroll need replaying.
           // Monaco computes the layout asynchronously after setModel, and
@@ -2487,6 +2507,7 @@ window.__ModuleLoader__.load({
             const tryApply = () => {
               const e2 = editorRef.current;
               if (!e2 || (typeof e2.isDisposed === "function" && e2.isDisposed())) return;
+              if (jumpSeqRef.current !== seq) return; // переход важнее возврата прокрутки
               if (Math.abs((e2.getScrollTop() || 0) - savedScroll) < 2) return; // already there
               e2.setScrollTop(savedScroll);
               attempts += 1;
@@ -2733,34 +2754,75 @@ window.__ModuleLoader__.load({
       // Мост для перехватчика openPath: обновляется при изменении колбэков,
       // чистится при размонтировании. При монтировании применяется очередь
       // pendingOpens — открытия из чата, пришедшие, когда Editor был размонтирован.
-      // Переход на строку: модель уже открыта, остаётся поставить курсор и
-      // прокрутить так, чтобы строка была по центру.
+      // Переход на строку: модель уже открыта, остаётся поставить курсор,
+      // прокрутить так, чтобы строка была по центру, и коротко её подсветить.
+      // Колонку режем по длине строки: в чате её обычно нет, а 400 из воздуха
+      // уводило бы курсор за конец короткой строки.
       const goToLine = useCallback((line, column) => {
         const ed = editorRef.current;
         const model = modelRef.current;
-        if (!ed || !model || !line) return;
+        if (!ed || !model || !line) return false;
         const total = model.getLineCount();
         const target = Math.min(Math.max(1, Math.round(line)), Math.max(1, total));
-        const col = Math.min(Math.max(1, Math.round(column || 1)), 400);
+        const maxCol = model.getLineMaxColumn(target);
+        const col = Math.min(Math.max(1, Math.round(column || 1)), maxCol);
+        jumpSeqRef.current += 1;
         ed.setPosition({ lineNumber: target, column: col });
-        ed.revealPositionInCenter({ lineNumber: target, column: col });
+        ed.revealLineInCenter(target);
         ed.focus();
+        const monaco = monacoRef.current;
+        if (monaco) {
+          try {
+            ed.deltaDecorations(jumpFlashRef.current || [], []);
+            jumpFlashRef.current = ed.deltaDecorations([], [{
+              range: new monaco.Range(target, 1, target, 1),
+              options: { isWholeLine: true, className: "bsl-jump-flash" },
+            }]);
+            if (jumpFlashTimerRef.current) clearTimeout(jumpFlashTimerRef.current);
+            jumpFlashTimerRef.current = setTimeout(() => {
+              jumpFlashTimerRef.current = null;
+              const e2 = editorRef.current;
+              const ids = jumpFlashRef.current || [];
+              jumpFlashRef.current = [];
+              if (!e2 || e2.isDisposed?.() || !ids.length) return;
+              try { e2.deltaDecorations(ids, []); } catch {}
+            }, 1500);
+          } catch {}
+        }
+        return true;
       }, []);
 
+      // Открыть файл и встать на строку — одним действием. Ключевое отличие от
+      // «openFile, а потом goToLine по таймеру»: модель дожидается, а
+      // восстановление view-state и автопереход к первому диффу отключаются,
+      // иначе они перекрывают целевой переход (переход «появлялся» через раз).
+      const openFileAt = useCallback(async (rawPath, line, column) => {
+        if (!line) return openFile(rawPath);
+        suppressViewRestoreRef.current = true;
+        try {
+          await openFile(rawPath);
+        } finally {
+          suppressViewRestoreRef.current = false;
+        }
+        // Автопереход к первому блоку изменений заказывается в openFile и
+        // срабатывает после ответа git-diff — снимаем заказ до него.
+        freshOpenPathRef.current = null;
+        goToLine(line, column);
+      }, [openFile, goToLine]);
+
       useEffect(() => {
-        editorBridge = { openFile, reveal, goToLine, ready: monacoReady, setTitle: setRootTitle };
+        editorBridge = { openFile, openFileAt, reveal, goToLine, ready: monacoReady, setTitle: setRootTitle };
         if (monacoReady && pendingOpens.length) {
           const queue = pendingOpens;
           pendingOpens = [];
           for (const item of queue.slice(-5)) {
             const target = typeof item === "string" ? { path: item } : item;
-            openFile(target.path);
+            openFileAt(target.path, target.line, target.column);
             if (typeof reveal === "function") reveal(target.path);
-            if (target.line) setTimeout(() => editorBridge && editorBridge.goToLine && editorBridge.goToLine(target.line, target.column), 150);
           }
         }
         return () => { editorBridge = null; };
-      }, [openFile, reveal, goToLine, monacoReady]);
+      }, [openFile, openFileAt, reveal, goToLine, monacoReady]);
 
       // ── Metadata tree (1C): lazy load + expand/collapse ────────────────
       const gitFilterRef = useRef(gitFilter);
@@ -3962,17 +4024,15 @@ window.__ModuleLoader__.load({
 
       // Открытие в нашем редакторе. Editor может быть размонтирован (активна
       // вкладка чата) — тогда путь ждёт в pendingOpens и применяется при
-      // монтировании.
+      // монтировании. Строка едет вместе с путём: openFileAt дожидается модели
+      // и только потом ставит курсор, поэтому переход не зависит от того,
+      // успел ли прочитаться файл за отведённые миллисекунды.
       const openInEditor = (filePath, line, column) => {
         const bridge = editorBridge;
-        const jump = () => {
-          const live = editorBridge;
-          if (line && live && typeof live.goToLine === "function") live.goToLine(line, column);
-        };
         if (bridge && typeof bridge.openFile === "function") {
-          bridge.openFile(filePath);
+          if (line && typeof bridge.openFileAt === "function") bridge.openFileAt(filePath, line, column);
+          else bridge.openFile(filePath);
           if (typeof bridge.reveal === "function") bridge.reveal(filePath);
-          if (line) setTimeout(jump, 150);
           setTimeout(switchToEditorTab, 80);
           return true;
         }
@@ -3981,7 +4041,10 @@ window.__ModuleLoader__.load({
         return true;
       };
 
-      const takeOver = async (rawPath, cwdOverride) => {
+      // nav — место, которое чат передал отдельно от пути: sidebarRight
+      // открывает файл адресом, а строку кладёт навигационным параметром
+      // ({ params: { line } }). Хвост «:832» в самом пути тоже понимаем.
+      const takeOver = async (rawPath, cwdOverride, nav) => {
         if (!interceptOn) return false;
         const raw = String(rawPath ?? "").trim();
         if (!raw || isFolderReveal(raw)) return false;
@@ -3989,9 +4052,11 @@ window.__ModuleLoader__.load({
         // существования файла, иначе путь с «:832» не найдётся.
         const spec = splitLineSpec(stripStrayRoot(raw));
         if (!spec.path || !wantsChatOpen(spec.path)) return false;
+        const navLine = nav && Number.isFinite(Number(nav.line)) && Number(nav.line) > 0 ? Number(nav.line) : undefined;
+        const navColumn = nav && Number.isFinite(Number(nav.column)) && Number(nav.column) > 0 ? Number(nav.column) : undefined;
         const target = await resolveChatPath(spec.path, cwdOverride || sessionCwd());
         if (!target) return false;
-        return openInEditor(target, spec.line, spec.column);
+        return openInEditor(target, navLine || spec.line, navColumn || spec.column);
       };
       // Конверт remote-вызова: ChatView проверяет result.ok и на провале
       // показывает диалог ошибки — успешный перехват обязан вернуть его же.
@@ -4138,16 +4203,36 @@ window.__ModuleLoader__.load({
           return typeof cwd === "string" ? cwd : "";
         } catch { return ""; }
       };
+      // Строка из чата приходит НЕ в адресе: адрес называет файл, а место —
+      // навигационный параметр ({ params: { line } }), так что один и тот же
+      // файл остаётся одной вкладкой независимо от строки.
+      const navOf = (options) => {
+        const params = options && typeof options === "object" ? options.params : undefined;
+        const line = params && typeof params.line === "number" ? params.line : undefined;
+        const column = params && typeof params.column === "number" ? params.column : undefined;
+        return { line, column };
+      };
       const makeSidebarWrapper = (svc, current) => async function interceptedOpenResource(address, options) {
         try {
           const parsed = parseFileAddress(address);
           // Относительный путь резолвим от cwd ТОЙ сессии, чей адрес пришёл:
           // клик приходит в контексте сессии чата, а не текущей вкладки.
-          if (parsed && await takeOver(parsed.path, parsed.scope === "session" ? cwdOfSession(parsed.sessionId) : "")) return;
+          if (parsed && await takeOver(parsed.path, parsed.scope === "session" ? cwdOfSession(parsed.sessionId) : "", navOf(options))) return;
         } catch (e) {
           console.error("[dsh-bsl-editor] sidebar open", e);
         }
         return current.call(svc, address, options);
+      };
+      // Тот же адрес, но открываемый из самой панели (действия вкладок,
+      // «открыть в сайдбаре» по правой кнопке): сессия приходит аргументом.
+      const makeSidebarInWrapper = (svc, current) => async function interceptedOpenResourceIn(sessionId, address, options) {
+        try {
+          const parsed = parseFileAddress(address);
+          if (parsed && await takeOver(parsed.path, cwdOfSession(sessionId), navOf(options))) return;
+        } catch (e) {
+          console.error("[dsh-bsl-editor] sidebar open-in", e);
+        }
+        return current.call(svc, sessionId, address, options);
       };
       let sidebarArmed = null;
       const ensureSidebarArmed = () => {
@@ -4155,13 +4240,19 @@ window.__ModuleLoader__.load({
         if (!svc || typeof svc.openResource !== "function") return;
         if (sidebarArmed && sidebarArmed.svc === svc) return;
         if (sidebarArmed) { try { sidebarArmed.dispose(); } catch {} }
-        const desc = Object.getOwnPropertyDescriptor(svc, "openResource");
-        const prev = svc.openResource;
-        const dispose = armService(svc, "openResource", (current) => makeSidebarWrapper(svc, current), () => {
-          if (desc) { try { Object.defineProperty(svc, "openResource", desc); return; } catch {} }
-          svc.openResource = prev;
-        });
-        sidebarArmed = { svc, dispose };
+        const disposers = [];
+        const armMethod = (key, makeWrapped) => {
+          if (typeof svc[key] !== "function") return;
+          const desc = Object.getOwnPropertyDescriptor(svc, key);
+          const prev = svc[key];
+          disposers.push(armService(svc, key, (current) => makeWrapped(current), () => {
+            if (desc) { try { Object.defineProperty(svc, key, desc); return; } catch {} }
+            svc[key] = prev;
+          }));
+        };
+        armMethod("openResource", (current) => makeSidebarWrapper(svc, current));
+        armMethod("openResourceIn", (current) => makeSidebarInWrapper(svc, current));
+        sidebarArmed = { svc, dispose: () => { for (const d of disposers) { try { d(); } catch {} } } };
       };
       ensureSidebarArmed();
       chatOpenDisposers.push(() => {
