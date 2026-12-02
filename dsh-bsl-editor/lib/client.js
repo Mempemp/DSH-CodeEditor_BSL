@@ -230,6 +230,221 @@ window.__ModuleLoader__.load({
       return m[ext] || "plaintext";
     }
 
+    /* MARKDOWN_PREVIEW_UTILS_START */
+    // The preview intentionally builds React text/elements instead of HTML.
+    // Raw HTML and images stay inert; only explicit, known-safe link schemes click.
+    function isMarkdownPath(path) {
+      return /\.(?:md|markdown)$/i.test(String(path || ""));
+    }
+
+    function safeMarkdownHref(value) {
+      const href = String(value || "").trim();
+      if (!href || /[\u0000-\u0020\u007f\\]/.test(href)) return null;
+      if (/^https?:\/\/[^\s]+$/i.test(href)) return href;
+      if (/^mailto:[^\s]+$/i.test(href)) return href;
+      if (/^#[^\s]+$/.test(href)) return href;
+      return null;
+    }
+
+    function markdownInline(source, jsx, prefix) {
+      const text = String(source || "");
+      const nodes = [];
+      let plain = "";
+      let at = 0;
+      const flush = () => { if (plain) nodes.push(plain); plain = ""; };
+      const add = (type, children, props = {}) => {
+        flush();
+        nodes.push(jsx(type, { ...props, children }, `${prefix}-${nodes.length}`));
+      };
+      while (at < text.length) {
+        // Backslash escapes for Markdown punctuation are emitted as plain text.
+        if (text[at] === "\\" && at + 1 < text.length && /[\\`*_{}\[\]()#+.!>~-]/.test(text[at + 1])) {
+          plain += text[at + 1];
+          at += 2;
+          continue;
+        }
+        if (text[at] === "`") {
+          let run = 1;
+          while (text[at + run] === "`") run += 1;
+          const fence = "`".repeat(run);
+          const end = text.indexOf(fence, at + run);
+          if (end >= 0) {
+            add("code", text.slice(at + run, end).replace(/\n/g, " "));
+            at = end + run;
+            continue;
+          }
+        }
+        const link = text.slice(at).match(/^(!?)\[([^\]]*)\]\(([^)\s]+)(?:\s+\"([^\"]*)\")?\)/);
+        if (link) {
+          flush();
+          const label = markdownInline(link[2], jsx, `${prefix}-${nodes.length}-label`);
+          // Images are deliberately not fetched or embedded in this MVP; keep
+          // their alt text visible instead of resolving local/remote resources.
+          if (link[1]) nodes.push(...label);
+          else {
+            const href = safeMarkdownHref(link[3]);
+            if (!href) nodes.push(...label);
+            else {
+              const props = { href };
+              if (/^https?:\/\//i.test(href)) {
+                props.target = "_blank";
+                props.rel = "noopener noreferrer";
+              }
+              if (link[4]) props.title = link[4];
+              nodes.push(jsx("a", { ...props, children: label }, `${prefix}-${nodes.length}`));
+            }
+          }
+          at += link[0].length;
+          continue;
+        }
+        let matched = false;
+        for (const [marker, tag] of [["**", "strong"], ["__", "strong"], ["~~", "del"], ["*", "em"], ["_", "em"]]) {
+          if (!text.startsWith(marker, at)) continue;
+          if ((marker === "*" && text.startsWith("**", at)) || (marker === "_" && text.startsWith("__", at))) continue;
+          const end = text.indexOf(marker, at + marker.length);
+          if (end <= at + marker.length) continue;
+          const inner = text.slice(at + marker.length, end);
+          if (!inner.trim()) continue;
+          add(tag, markdownInline(inner, jsx, `${prefix}-${nodes.length}`));
+          at = end + marker.length;
+          matched = true;
+          break;
+        }
+        if (matched) continue;
+        plain += text[at];
+        at += 1;
+      }
+      flush();
+      return nodes;
+    }
+
+    function renderMarkdownBlocks(source, jsx, jsxs, prefix = "md", headingCounts = new Map()) {
+      const lines = String(source || "").replace(/\r\n?/g, "\n").split("\n");
+      const blocks = [];
+      let at = 0;
+      const element = (type, children, key, props = {}) => jsx(type, { ...props, children }, `${prefix}-${key}`);
+      const headingId = (text) => {
+        let slug = String(text || "")
+          .replace(/!?\[([^\]]*)\]\([^)]+\)/g, "$1")
+          .replace(/`([^`]*)`/g, "$1")
+          .replace(/<[^>]*>/g, "")
+          .replace(/[*_~]/g, "")
+          .toLowerCase()
+          .replace(/[^\p{L}\p{N}\s-]/gu, "")
+          .trim()
+          .replace(/\s+/g, "-")
+          .replace(/-+/g, "-") || "section";
+        const count = (headingCounts.get(slug) || 0) + 1;
+        headingCounts.set(slug, count);
+        return count === 1 ? slug : `${slug}-${count}`;
+      };
+      const inline = (text, key) => markdownInline(text, jsx, `${prefix}-${key}`);
+      const isList = (line) => /^ {0,3}(?:[-+*]\s+|\d{1,9}[.)]\s+)/.test(line);
+      const isFence = (line) => /^ {0,3}(?:`{3,}|~{3,})/.test(line);
+      const isRule = (line) => /^ {0,3}(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$/.test(line);
+      const isTable = (line, next) => line.includes("|") && !!next && /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(next);
+      const cellsOf = (line) => {
+        let value = line.trim();
+        if (value.startsWith("|")) value = value.slice(1);
+        if (value.endsWith("|")) value = value.slice(0, -1);
+        const cells = [];
+        let cell = "";
+        let escaped = false;
+        for (const ch of value) {
+          if (ch === "|" && !escaped) { cells.push(cell); cell = ""; continue; }
+          if (ch === "|" && escaped) cell = cell.slice(0, -1) + "|";
+          else cell += ch;
+          escaped = ch === "\\" && !escaped;
+          if (ch !== "\\") escaped = false;
+        }
+        cells.push(cell);
+        return cells.map((part) => part.trim());
+      };
+
+      while (at < lines.length) {
+        const line = lines[at];
+        if (!line.trim()) { at += 1; continue; }
+        const fence = line.match(/^ {0,3}(`{3,}|~{3,})\s*([^\s`]*)?.*$/);
+        if (fence) {
+          const marker = fence[1][0];
+          const minimum = fence[1].length;
+          const body = [];
+          at += 1;
+          while (at < lines.length) {
+            const close = lines[at].match(/^ {0,3}(`+|~+)\s*$/);
+            if (close && close[1][0] === marker && close[1].length >= minimum) { at += 1; break; }
+            body.push(lines[at++]);
+          }
+          const language = (fence[2] || "").match(/^[A-Za-z0-9_+-]{1,32}$/)?.[0];
+          const code = element("code", body.join("\n"), `code-${blocks.length}`, language ? { className: `language-${language}` } : {});
+          blocks.push(element("pre", code, `pre-${blocks.length}`));
+          continue;
+        }
+        const heading = line.match(/^ {0,3}(#{1,6})(?:\s+|$)(.*)$/);
+        if (heading) {
+          const level = heading[1].length;
+          blocks.push(element(`h${level}`, inline(heading[2], `heading-${blocks.length}`), `heading-${blocks.length}`, { id: headingId(heading[2]) }));
+          at += 1;
+          continue;
+        }
+        if (at + 1 < lines.length && /^ {0,3}(?:=+|-+)\s*$/.test(lines[at + 1])) {
+          const level = /^\s*=/.test(lines[at + 1]) ? "h1" : "h2";
+          blocks.push(element(level, inline(line.trim(), `setext-${blocks.length}`), `setext-${blocks.length}`, { id: headingId(line.trim()) }));
+          at += 2;
+          continue;
+        }
+        if (isRule(line)) { blocks.push(element("hr", null, `hr-${blocks.length}`)); at += 1; continue; }
+        if (/^ {0,3}>/.test(line)) {
+          const quote = [];
+          while (at < lines.length && /^ {0,3}>/.test(lines[at])) quote.push(lines[at++].replace(/^ {0,3}> ?/, ""));
+          blocks.push(element("blockquote", renderMarkdownBlocks(quote.join("\n"), jsx, jsxs, `${prefix}-quote-${blocks.length}`, headingCounts), `quote-${blocks.length}`));
+          continue;
+        }
+        if (isTable(line, lines[at + 1])) {
+          const headers = cellsOf(line);
+          const alignments = cellsOf(lines[at + 1]).map((cell) => cell.startsWith(":") && cell.endsWith(":") ? "center" : cell.endsWith(":") ? "right" : cell.startsWith(":") ? "left" : undefined);
+          const makeRow = (values, tag, rowKey) => jsxs("tr", { children: values.map((value, index) => jsx(tag, { style: alignments[index] ? { textAlign: alignments[index] } : undefined, children: inline(value, `${rowKey}-${index}`) }, `${prefix}-${rowKey}-${index}`)) }, `${prefix}-${rowKey}`);
+          const head = element("thead", makeRow(headers, "th", `table-head-${blocks.length}`), `table-thead-${blocks.length}`);
+          at += 2;
+          const rows = [];
+          while (at < lines.length && lines[at].includes("|") && lines[at].trim()) {
+            rows.push(makeRow(cellsOf(lines[at]), "td", `table-row-${blocks.length}-${rows.length}`));
+            at += 1;
+          }
+          const body = element("tbody", rows, `table-tbody-${blocks.length}`);
+          const table = jsxs("table", { children: [head, body] }, `${prefix}-table-${blocks.length}`);
+          blocks.push(element("div", table, `table-wrap-${blocks.length}`, { className: "bsl-md-table-wrap" }));
+          continue;
+        }
+        const firstList = line.match(/^ {0,3}([-+*])\s+(.*)$/) || line.match(/^ {0,3}(\d{1,9})[.)]\s+(.*)$/);
+        if (firstList) {
+          const ordered = /^\d+$/.test(firstList[1]);
+          const items = [];
+          while (at < lines.length) {
+            const item = lines[at].match(/^ {0,3}([-+*])\s+(.*)$/) || lines[at].match(/^ {0,3}(\d{1,9})[.)]\s+(.*)$/);
+            if (!item || /^\d+$/.test(item[1]) !== ordered) break;
+            items.push(element("li", inline(item[2], `list-${blocks.length}-${items.length}`), `list-${blocks.length}-${items.length}`));
+            at += 1;
+          }
+          blocks.push(jsxs(ordered ? "ol" : "ul", { children: items }, `${prefix}-list-${blocks.length}`));
+          continue;
+        }
+
+        const paragraph = [line];
+        at += 1;
+        while (at < lines.length && lines[at].trim()) {
+          const next = lines[at];
+          if (/^ {0,3}(?:#{1,6})(?:\s+|$)/.test(next) || isFence(next) || isRule(next) || /^ {0,3}>/.test(next) || isList(next) || isTable(next, lines[at + 1])) break;
+          if (at + 1 < lines.length && /^ {0,3}(?:=+|-+)\s*$/.test(lines[at + 1])) break;
+          paragraph.push(next);
+          at += 1;
+        }
+        blocks.push(element("p", inline(paragraph.join("\n"), `paragraph-${blocks.length}`), `paragraph-${blocks.length}`));
+      }
+      return blocks;
+    }
+    /* MARKDOWN_PREVIEW_UTILS_END */
+
     // Причину называет хост — её надо прочитать и на ошибке: без этого на экране
     // оставалось голое «HTTP 400», по которому нельзя понять, что случилось
     // (нет git, папка не выгрузка 1С, файл не текстовый, в индексе пусто).
@@ -816,6 +1031,8 @@ window.__ModuleLoader__.load({
       const [rootPath, setRootPath] = useState(editorPersist.rootPath); // workspace root dir
       const [openPath, setOpenPath] = useState(editorPersist.openPath);
       const [openContent, setOpenContent] = useState(editorPersist.openContent);
+      const [previewPath, setPreviewPath] = useState("");
+      const markdownPreview = isMarkdownPath(openPath) && previewPath === openPath;
       const [dirty, setDirty] = useState(editorPersist.dirty);
       const [saving, setSaving] = useState(false);
       const [saveError, setSaveError] = useState("");
@@ -958,6 +1175,16 @@ window.__ModuleLoader__.load({
       const [rejectAllArmed, setRejectAllArmed] = useState(false);
       useEffect(() => { rootPathRef.current = rootPath; }, [rootPath]);
       useEffect(() => { openPathRef.current = openPath; }, [openPath]);
+      useEffect(() => {
+        if (markdownPreview) return;
+        const ed = editorRef.current;
+        if (!ed || ed.isDisposed?.()) return;
+        const frame = requestAnimationFrame(() => {
+          const current = editorRef.current;
+          if (current && !current.isDisposed?.()) current.layout();
+        });
+        return () => cancelAnimationFrame(frame);
+      }, [markdownPreview]);
       const dirtyRef = useRef(false);
       useEffect(() => { dirtyRef.current = dirty; }, [dirty]);
 
@@ -1055,7 +1282,19 @@ window.__ModuleLoader__.load({
             // яркости держит их контраст (#313131 на #929292) и не трогает
             // тёмную тему.
             + "body:not([data-ds-dark-theme]) .bsl-meta-icon{filter:invert(.85)}"
-            + ".dm-float,.dm-float-panel{top:84px!important}";
+            + ".dm-float,.dm-float-panel{top:84px!important}"
+            + ".bsl-md-preview{box-sizing:border-box;width:100%;height:100%;overflow:auto;padding:20px 24px calc(var(--dsh-composer-height,152px) + 32px);font:var(--dsw-font-s-14);line-height:1.6;color:var(--dsw-alias-label-primary);overflow-wrap:anywhere}"
+            + ".bsl-md-preview>*{max-width:920px;margin-left:auto;margin-right:auto}"
+            + ".bsl-md-preview h1,.bsl-md-preview h2,.bsl-md-preview h3,.bsl-md-preview h4,.bsl-md-preview h5,.bsl-md-preview h6{line-height:1.3;margin:1.35em auto .55em;font-weight:650}"
+            + ".bsl-md-preview h1,.bsl-md-preview h2{padding-bottom:.3em;border-bottom:1px solid var(--dsw-alias-border-l2,#3a3d45)}"
+            + ".bsl-md-preview p{margin:0 auto 1em}.bsl-md-preview ul,.bsl-md-preview ol{padding-left:2em;margin:0 auto 1em}"
+            + ".bsl-md-preview blockquote{border-left:3px solid var(--dsw-alias-state-business-primary,#4a9eff);padding:.1em 0 .1em 1em;margin:0 auto 1em;color:var(--dsw-alias-label-secondary,#8a94a6)}"
+            + ".bsl-md-preview code{font-family:var(--monaco-monospace-font,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:.92em;padding:.12em .35em;border-radius:4px;background:var(--dsw-alias-bg-layer-1,#1b1d22)}"
+            + ".bsl-md-preview pre{box-sizing:border-box;max-width:920px;margin:0 auto 1em;padding:12px 14px;overflow:auto;border:1px solid var(--dsw-alias-border-l2,#3a3d45);border-radius:8px;background:var(--dsw-alias-bg-layer-1,#1b1d22)}"
+            + ".bsl-md-preview pre code{padding:0;background:transparent;white-space:pre;font-size:13px}"
+            + ".bsl-md-preview a{color:var(--dsw-alias-state-business-primary,#4a9eff);text-decoration:underline;text-underline-offset:2px}"
+            + ".bsl-md-preview hr{max-width:920px;border:0;border-top:1px solid var(--dsw-alias-border-l2,#3a3d45);margin:1.5em auto}"
+            + ".bsl-md-table-wrap{overflow:auto}.bsl-md-preview table{border-collapse:collapse;min-width:50%;margin:0 auto 1em}.bsl-md-preview th,.bsl-md-preview td{padding:6px 10px;border:1px solid var(--dsw-alias-border-l2,#3a3d45);text-align:left}.bsl-md-preview th{background:var(--dsw-alias-bg-layer-1,#1b1d22)}";
           document.head.appendChild(st);
           // Подсказки — своей таблицей стилей: их рисуют обе половины (React в
           // редакторе и обычный DOM поверх окна), правила должны быть одни.
@@ -1464,15 +1703,14 @@ window.__ModuleLoader__.load({
         // Canonical form up front: every consumer (tabs, refs, dirty map)
         // works with one spelling of the path.
         const fullPath = normPath(rawPath);
-        // Drive ALL consumers (tab highlight, refs, view-state keys) from this
-        // one value — it must update on every switch, not only on first open.
-        setOpenPath(fullPath);
+        // Keep the prior file active until the new model is available. If disk
+        // read fails, the preview and Monaco must not pair old content with a new path.
         showNotice(null);
         try {
           addTab(fullPath);
           const monaco = monacoRef.current;
           const ed = editorRef.current;
-          if (!monaco || !ed) return;
+          if (!monaco || !ed) return false;
           // Remember where the outgoing tab was scrolled / positioned.
           if (openPathRef.current && modelRef.current) {
             viewStatesRef.current.set(openPathRef.current, ed.saveViewState());
@@ -1514,6 +1752,9 @@ window.__ModuleLoader__.load({
           }
           modelRef.current = model;
           ed.setModel(model);
+          // Drive the tab highlight, refs and view-state keys from the same
+          // successful model switch; failed reads leave the previous file active.
+          setOpenPath(fullPath);
           const st = viewStatesRef.current.get(fullPath);
           if (st && !suppressViewRestoreRef.current) {
             // Apply after Monaco recomputes layout for the new model —
@@ -1540,8 +1781,11 @@ window.__ModuleLoader__.load({
           setDirty(openBuffersRef.current.has(fullPath));
           setSaveError("");
           refreshGitDecorations(fullPath);
+          return true;
         } catch (e) {
           console.error("[dsh-bsl-editor] open", e);
+          showNotice("Не удалось открыть файл" + (e?.message ? ": " + e.message : ""), false, "warning");
+          return false;
         }
       }, [checkExternalChange]);
 
@@ -1571,8 +1815,9 @@ window.__ModuleLoader__.load({
         const p = normPath(path);
         if (p === openPathRef.current) return;
         followTabRef.current = p;
-        await openFile(p);
-        setHighlightPath(p);
+        const opened = await openFile(p);
+        if (opened) setHighlightPath(p);
+        else if (followTabRef.current === p) followTabRef.current = null;
       }, [openFile]);
       const closeTab = useCallback(async (path) => {
         const rest = tabs.filter((p) => p !== path);
@@ -3507,6 +3752,14 @@ window.__ModuleLoader__.load({
                   jsx("polyline", { points: "7 3 7 8 15 8" }),
                 ] }),
               }),
+              isMarkdownPath(openPath) ? jsx("button", {
+                className: "bsl-hunk-btn",
+                onClick: () => setPreviewPath(markdownPreview ? "" : openPath),
+                title: markdownPreview ? "Показать исходный Markdown" : "Показать форматированный Markdown",
+                "aria-label": markdownPreview ? "К исходнику Markdown" : "Предпросмотр Markdown",
+                "aria-pressed": markdownPreview,
+                children: markdownPreview ? "К исходнику" : "Предпросмотр",
+              }) : null,
             ] }) : null,
             tabs.length === 0 ? jsx("span", { style: { opacity: 0.5, padding: "0 6px" }, children: "Нет открытых файлов" }) : null,
             tabs.map((p) => {
@@ -3686,7 +3939,7 @@ window.__ModuleLoader__.load({
         }),
                 jsx("div", {
                   ref: containerRef,
-                  style: { flex: 1, minWidth: 0, position: "relative" },
+                  style: { flex: 1, minWidth: 0, position: "relative", display: markdownPreview ? "none" : "block" },
                   // Перехватываем в фазе захвата: Monaco тоже слушает contextmenu
                   // и мог бы погасить событие до нас.
                   onContextMenuCapture: (event) => {
@@ -3726,6 +3979,14 @@ window.__ModuleLoader__.load({
                 })
           ) : null,
         ]}),
+        markdownPreview ? jsx("div", {
+          className: "bsl-md-preview",
+          role: "region",
+          "aria-label": "Предпросмотр Markdown",
+          tabIndex: 0,
+          style: { flex: 1, minWidth: 0, minHeight: 0 },
+          children: renderMarkdownBlocks(openContent, jsx, jsxs),
+        }) : null,
         ]}),
         ctxMenu ? jsxs(React.Fragment, { children: [
           jsx("div", { style: { position: "fixed", inset: 0, zIndex: 2147482900, background: "transparent" }, onMouseDown: () => setCtxMenu(null), onContextMenu: (e) => { e.preventDefault(); setCtxMenu(null); } }),
