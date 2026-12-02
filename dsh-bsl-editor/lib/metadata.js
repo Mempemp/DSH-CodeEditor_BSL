@@ -823,6 +823,87 @@ export class MetaModel {
     return out;
   }
 
+  // Файл → путь «группа › объект › раздел › файл» для хлебных крошек и для
+  // раскрытия метаданных до открытого файла. Метки, иконки и ключи узлов —
+  // из тех же таблиц, что и дерево: второго источника правды нет.
+  // chain — ключи, которые надо раскрыть сверху вниз; в него попадают и
+  // разделы вроде «Модули», которые в крошках не показываются.
+  async describePath(abs) {
+    await this.init();
+    const norm = String(abs || "").replace(/\\/g, "/");
+    const root = String(this.configRoot || "").replace(/\\/g, "/").replace(/\/+$/, "");
+    const low = norm.toLowerCase();
+    if (!root || !(low === root.toLowerCase() || low.startsWith(root.toLowerCase() + "/"))) {
+      return { ok: true, group: null, crumbs: [], chain: [] };
+    }
+    const parts = norm.slice(root.length).replace(/^\/+/, "").split("/");
+    const chain = [];
+    const crumbs = [];
+    let i = 0;
+    let group = null;
+    const entry = [...COMMON_GROUPS, ...MAIN_GROUPS].find(([d]) => d === parts[0]);
+    if (parts[i] === EXT_DIR) {
+      group = "ext";
+      chain.push(EXT_DIR);
+      crumbs.push({ label: EXT_LABEL, icon: EXT_ICON, key: EXT_DIR, chain: chain.slice() });
+      i = 1;
+    } else if (entry) {
+      const [dir, label, icon] = entry;
+      if (COMMON_GROUPS.some(([d]) => d === dir)) {
+        group = "common";
+        chain.push("Общие");
+        crumbs.push({ label: "Общие", icon: "common", key: "Общие", chain: chain.slice() });
+      } else {
+        group = "main";
+      }
+      chain.push(dir);
+      crumbs.push({ label, icon, key: dir, chain: chain.slice() });
+      i = 1;
+    }
+    // Имя объекта — следующий сегмент; файл-описание <Имя>.xml заканчивает путь.
+    let objKey = "";
+    if (chain.length && i < parts.length) {
+      const seg = parts[i];
+      if (/\.(xml|bsl|mdo|os)$/i.test(seg)) {
+        crumbs.push({ label: seg, icon: this.groupIcon(parts[0]), file: norm, chain: chain.slice(), highlight: norm });
+        return { ok: true, group, crumbs, chain };
+      }
+      objKey = parts[0] + "/" + seg;
+      chain.push(objKey);
+      crumbs.push({ label: seg, icon: this.groupIcon(parts[0]), key: objKey, chain: chain.slice() });
+      i += 1;
+    }
+    let section = null;
+    while (i < parts.length) {
+      const seg = parts[i];
+      const isLast = i === parts.length - 1;
+      // Папки-обёртки выгрузки: в крошках они не нужны.
+      if (!isLast && (seg === "Ext" || seg === "Form")) { i += 1; continue; }
+      const folder = FOLDER_SECTIONS[seg.toLowerCase()];
+      if (!isLast && folder) {
+        const key = objKey + "/" + folder.key;
+        chain.push(key);
+        crumbs.push({ label: folder.label, icon: folder.icon, key, chain: chain.slice() });
+        section = folder.key;
+        i += 1;
+        continue;
+      }
+      if (!isLast && !/\.(bsl|os|xml)$/i.test(seg)) {
+        crumbs.push({ label: seg, icon: null, chain: chain.slice() });
+        i += 1;
+        continue;
+      }
+      // Модуль лежит в разделе «Модули» дерева: раскрыть его нужно, в крошках — нет.
+      if (/\.(bsl|os)$/i.test(seg) && section !== "forms" && section !== "commands" && objKey) {
+        const modulesKey = objKey + "/Модули";
+        if (!chain.includes(modulesKey)) chain.push(modulesKey);
+      }
+      crumbs.push({ label: moduleFileLabel(seg, section), icon: fileIconFor(seg, section), file: norm, chain: chain.slice(), highlight: norm });
+      i += 1;
+    }
+    return { ok: true, group, crumbs, chain };
+  }
+
   // --- EDT helpers ---------------------------------------------------------
 
   async ensureMdo() {
@@ -1168,6 +1249,43 @@ const MODULE_FILES = {
   "ValueManagerModule.bsl": "Модуль менеджера значения",
   "Module.bsl": "Модуль объекта (legacy)",
 };
+
+// Дополнительные имена модулей — те же подписи, что у листьев дерева.
+const EXTRA_MODULE_LABELS = {
+  "CommandModule.bsl": "Модуль команды",
+  "EventSubscriptionModule.bsl": "Модуль подписки",
+  "ScheduledJobModule.bsl": "Модуль задания",
+};
+
+// Папки внутри объекта → разделы дерева (ключи совпадают с SECTION_META).
+const FOLDER_SECTIONS = Object.fromEntries(
+  [
+    ["forms", "forms"],
+    ["commands", "commands"],
+    ["templates", "templates"],
+    ["tabularsections", "tabularSections"],
+    ["attributes", "attributes"],
+    ["operations", "operations"],
+    ["urltemplates", "urlTemplates"],
+  ].map(([folder, key]) => [folder, { key, label: SECTION_META[key].label, icon: SECTION_META[key].icon }]),
+);
+
+function moduleFileLabel(seg, section) {
+  const low = seg.toLowerCase();
+  // «Module.bsl» значит разное в разных папках — сперва контекст, потом таблица.
+  if (low === "module.bsl") return section === "forms" ? "Модуль формы" : section === "commands" ? "Модуль команды" : "Модуль";
+  if (low === "form.xml") return "Форма";
+  return MODULE_FILES[seg] || EXTRA_MODULE_LABELS[seg] || seg;
+}
+
+function fileIconFor(seg, section) {
+  const low = seg.toLowerCase();
+  if (section === "forms") return "form";
+  if (section === "commands") return "command";
+  if (low.endsWith(".bsl") || low.endsWith(".os")) return "commonModule";
+  if (low.endsWith(".xml")) return "common";
+  return null;
+}
 
 // Object types that ARE a single module file: the tree item opens the file
 // directly instead of nesting a «Модули» section.

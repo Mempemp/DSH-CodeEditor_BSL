@@ -839,11 +839,30 @@ window.__ModuleLoader__.load({
       const [treeWidth, setTreeWidth] = useState(editorPersist.treeWidth);
       const [gitFilter, setGitFilter] = useState(editorPersist.gitFilter);
       const [tabs, setTabs] = useState(editorPersist.tabs);
+      // Хлебные крошки: путь файла → { crumbs, chain } от хоста (/bsl/meta/path).
+      // Кэш на сессию: крошки и иконки вкладок не дёргают хост на перерисовку.
+      const [fileCrumbs, setFileCrumbs] = useState(new Map());
+      const fileCrumbsRef = useRef(fileCrumbs);
+      fileCrumbsRef.current = fileCrumbs;
+      const [tabMenu, setTabMenu] = useState(null); // { x, y, path } — правый клик по вкладке
+      const [outline, setOutline] = useState(null); // { x, y, items, active } — структура модуля
+      const [cursorSymbol, setCursorSymbol] = useState(null); // { name, line, end } — процедура под курсором
+      const [edWidth, setEdWidth] = useState(0); // ширина области редактора: по ней сокращаются крошки
+      const tabsBoxRef = useRef(null);
+      const tabActionsRef = useRef(null);
+      const symbolsRef = useRef({ key: "", items: [] });
+      const symbolTimerRef = useRef(null);
+      const symbolSyncRef = useRef(null); // пересчёт крошки-символа после смены модели
+      const pendingMetaCenterRef = useRef(null); // { target, fallback } — центровать, когда узел отрисуется
 
       // Metadata-tree mode: "files" (fs tree) | "meta" (1C metadata tree).
       const [mode, setMode] = useState(editorPersist.mode);
       const [metaChildren, setMetaChildren] = useState(() => new Map(editorPersist.metaChildren)); // nodeKey -> items[]
       const [metaExpanded, setMetaExpanded] = useState(() => new Set(editorPersist.metaExpanded)); // expanded nodeKeys
+      const metaChildrenRef = useRef(metaChildren);
+      metaChildrenRef.current = metaChildren;
+      const metaExpandedRef = useRef(metaExpanded);
+      metaExpandedRef.current = metaExpanded;
       const [metaInfo, setMetaInfo] = useState(editorPersist.metaInfo); // /bsl/meta/status result
       const [metaError, setMetaError] = useState(editorPersist.metaError);
       const [metaLoadingKey, setMetaLoadingKey] = useState(null); // какой узел метаданных читается
@@ -1052,6 +1071,57 @@ window.__ModuleLoader__.load({
             // яркости держит их контраст (#313131 на #929292) и не трогает
             // тёмную тему.
             + "body:not([data-ds-dark-theme]) .bsl-meta-icon{filter:invert(.85)}"
+            // Вкладки как в VS Code: полоса — часть группы редактора, активная
+            // вкладка красится фоном Monaco и «втекает» в код. Нижняя линия
+            // полосы — inset-тень: её перекрывает активная вкладка, а border
+            // остался бы поверх.
+            + ".bsl-tabs{display:flex;align-items:stretch;height:35px;flex:none;background:var(--dsw-alias-bg-layer-2);box-shadow:inset 0 -1px 0 var(--dsw-alias-border-l2);overflow-x:auto;overflow-y:hidden;scrollbar-width:none}"
+            + ".bsl-tabs::-webkit-scrollbar{display:none}"
+            + ".bsl-tab{box-sizing:border-box;display:flex;align-items:center;gap:6px;flex:0 1 210px;min-width:96px;max-width:210px;padding:0 8px 0 10px;border-right:1px solid var(--dsw-alias-border-l2);color:var(--dsw-alias-label-secondary,#8a94a6);font:var(--dsw-font-s-14);cursor:pointer;white-space:nowrap;position:relative;user-select:none}"
+            + ".bsl-tab:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}"
+            + ".bsl-tab--active{background:#272822;color:#F8F8F2;box-shadow:inset 0 2px 0 var(--dsw-alias-state-business-primary,#4a9eff)}"
+            + ".bsl-tab-name{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}"
+            + ".bsl-tab-dot{display:none;width:8px;height:8px;border-radius:50%;background:currentColor;opacity:.85;flex:none}"
+            + ".bsl-tab-close{display:flex;align-items:center;justify-content:center;flex:none;width:16px;height:16px;border-radius:4px;font-size:12px;line-height:1;opacity:0}"
+            + ".bsl-tab--active .bsl-tab-close,.bsl-tab:hover .bsl-tab-close{opacity:.7}"
+            + ".bsl-tab-close:hover{background:rgba(127,127,127,.28);opacity:1}"
+            + ".bsl-tab--dirty .bsl-tab-dot{display:block}"
+            + ".bsl-tab--dirty .bsl-tab-close{display:none}"
+            + ".bsl-tab--dirty:hover .bsl-tab-close{display:flex}"
+            + ".bsl-tab--dirty:hover .bsl-tab-dot{display:none}"
+            // Крошки идут по тёмному фону редактора в обеих темах — это его часть.
+            + ".bsl-crumbs{display:flex;align-items:center;gap:2px;height:24px;padding:0 8px;flex:none;background:#272822;box-shadow:inset 0 -1px 0 rgba(128,128,128,.18);color:#A0A09A;font:var(--dsw-font-s-14);white-space:nowrap;overflow:hidden}"
+            + ".bsl-crumb{display:flex;align-items:center;gap:4px;min-width:0;padding:1px 4px;border-radius:4px;cursor:pointer}"
+            + ".bsl-crumb:hover{background:rgba(255,255,255,.08);color:#F8F8F2}"
+            + ".bsl-crumb--static{cursor:default}"
+            + ".bsl-crumb--static:hover{background:transparent;color:inherit}"
+            + ".bsl-crumb-label{min-width:0;overflow:hidden;text-overflow:ellipsis}"
+            + ".bsl-crumb-sep{flex:none;opacity:.45;font-size:10px}"
+            + ".bsl-crumb-sym{flex:none;color:#AE81FF}"
+            // Панель просмотра изменений — своя строка под крошками, на фоне кода.
+            // Кнопки перекрашены под тёмный редактор: штатные чипы DSH на нём
+            // читаются как второй интерфейс.
+            + ".bsl-reviewbar{display:flex;align-items:center;justify-content:flex-end;gap:6px;height:30px;flex:none;padding:0 10px;background:#272822;box-shadow:inset 0 -1px 0 rgba(128,128,128,.18)}"
+            + ".bsl-reviewbar .bsl-hunk-btn{background:transparent;border-color:rgba(255,255,255,.16);color:#C8C8C0;box-shadow:none}"
+            + ".bsl-reviewbar .bsl-hunk-btn:hover{background:rgba(255,255,255,.08);color:#F8F8F2}"
+            + ".bsl-reviewbar .bsl-hunk-btn--reject:hover{background:rgba(248,81,73,.18);border-color:rgba(248,81,73,.55);color:#f88f8a}"
+            + ".bsl-reviewbar .bsl-hunk-btn--accept:hover{background:rgba(46,160,67,.18);border-color:rgba(46,160,67,.55);color:#7ee2a8}"
+            + ".bsl-reviewbar .bsl-hunk-btn--armed{background:rgba(248,81,73,.22)!important;border-color:rgba(248,81,73,.6)!important;color:#f88f8a!important}"
+            + ".bsl-icon-btn{display:inline-flex;align-items:center;justify-content:center;gap:4px;height:22px;min-width:28px;padding:0 6px;border:1px solid transparent;border-radius:6px;background:transparent;color:#A0A09A;cursor:pointer;font-family:var(--dsw-font-family,inherit);font-size:12px;line-height:1}"
+            + ".bsl-icon-btn:hover{background:rgba(255,255,255,.08);color:#F8F8F2}"
+            + ".bsl-icon-btn--on{color:#7aaaff;border-color:rgba(122,170,255,.45);background:rgba(122,170,255,.12)}"
+            + ".bsl-icon-btn--on:hover{background:rgba(122,170,255,.18);color:#9cc4ff}"
+            + ".bsl-icon-btn--off{opacity:.4;cursor:default}"
+            + ".bsl-icon-btn--off:hover{background:transparent;color:#A0A09A}"
+            + ".bsl-icon-btn-badge{font-size:11px;opacity:.85}"
+            + ".bsl-outline-row{display:flex;align-items:baseline;justify-content:space-between;gap:12px;padding:4px 10px;border-radius:6px;cursor:pointer;white-space:nowrap;font:var(--dsw-font-s-14)}"
+            + ".bsl-outline-row:hover{background:var(--dsw-alias-interactive-bg-hover)}"
+            + ".bsl-outline-row--active{background:var(--dsw-alias-interactive-bg-hover);color:#7aaaff}"
+            + ".bsl-outline-kind{flex:none;opacity:.5;font-size:11px}"
+            // Иконки метаданных инвертируются в светлой теме под светлые
+            // поверхности; активная вкладка и крошки стоят на тёмном фоне
+            // редактора — там инверсия не нужна.
+            + "body:not([data-ds-dark-theme]) .bsl-tab--active .bsl-meta-icon,body:not([data-ds-dark-theme]) .bsl-crumbs .bsl-meta-icon{filter:none}"
             + ".dm-float,.dm-float-panel{top:84px!important}";
           document.head.appendChild(st);
           // Подсказки — своей таблицей стилей: их рисуют обе половины (React в
@@ -1503,6 +1573,9 @@ window.__ModuleLoader__.load({
           }
           modelRef.current = model;
           ed.setModel(model);
+          // Крошка «символ под курсором» должна появиться сразу, не дожидаясь
+          // первого движения каретки: модель только что подставили.
+          symbolSyncRef.current?.();
           const st = viewStatesRef.current.get(fullPath);
           if (st && !suppressViewRestoreRef.current) {
             // Apply after Monaco recomputes layout for the new model —
@@ -1533,6 +1606,186 @@ window.__ModuleLoader__.load({
           console.error("[dsh-bsl-editor] open", e);
         }
       }, [checkExternalChange]);
+
+      // Путь файла → цепочка узлов метаданных: один запрос на файл, дальше кэш.
+      // Нет ответа (папка не выгрузка 1С) — крошки покажут обычный путь.
+      useEffect(() => {
+        const need = [...new Set([...tabs, openPath].filter(Boolean))].filter((p) => !fileCrumbsRef.current.has(p));
+        if (!need.length) return undefined;
+        let alive = true;
+        (async () => {
+          const add = new Map();
+          await Promise.all(need.map(async (p) => {
+            try {
+              const d = await fetchJson("/bsl/meta/path?file=" + encodeURIComponent(p));
+              add.set(p, d && d.ok ? d : { ok: false, crumbs: [], chain: [] });
+            } catch {
+              add.set(p, { ok: false, crumbs: [], chain: [] });
+            }
+          }));
+          if (!alive || !add.size) return;
+          setFileCrumbs((prev) => { const m = new Map(prev); for (const [k, v] of add) m.set(k, v); return m; });
+        })();
+        return () => { alive = false; };
+      }, [tabs, openPath]);
+
+      // Проект сменился — прежние пути к метаданным уже не про эти файлы.
+      useEffect(() => { setFileCrumbs(new Map()); }, [rootPath]);
+
+      // Модель закрытого файла освобождаем: её текст больше не нужен.
+      const disposeModelFor = (path) => {
+        const monaco = monacoRef.current;
+        if (!monaco) return;
+        try {
+          monaco.editor.getModel(monaco.Uri.parse("file:///" + path.replace(/\\/g, "/")))?.dispose?.();
+        } catch {}
+      };
+
+      const closeOtherTabs = useCallback((keep) => {
+        const rest = tabs.filter((p) => p !== keep);
+        if (!rest.length) return;
+        for (const p of rest) {
+          openBuffersRef.current.delete(p);
+          viewStatesRef.current.delete(p);
+          disposeModelFor(p);
+        }
+        setTabDirty((prev) => { const s = new Set(prev); for (const p of rest) s.delete(p); return s; });
+        setTabs([keep]);
+        if (openPathRef.current !== keep) {
+          followTabRef.current = keep;
+          openFile(keep);
+        }
+      }, [tabs, openFile]);
+
+      const closeAllTabs = useCallback(() => {
+        for (const p of tabs) {
+          openBuffersRef.current.delete(p);
+          viewStatesRef.current.delete(p);
+          disposeModelFor(p);
+        }
+        setTabs([]);
+        setTabDirty(new Set());
+        setOpenPath(null);
+        openPathRef.current = null;
+        if (editorRef.current) editorRef.current.setModel(null);
+        modelRef.current = null;
+        resetDiffViewRef.current?.();
+        setHighlightPath(null);
+      }, [tabs]);
+
+      // Колесо над полосой вкладок прокручивает её по горизонтали: вкладок
+      // бывает больше, чем влезает. preventDefault требует непассивный слушатель,
+      // через React-свойство его не получить.
+      useEffect(() => {
+        const box = tabsBoxRef.current;
+        if (!box) return undefined;
+        const onWheel = (e) => {
+          if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
+          const max = box.scrollWidth - box.clientWidth;
+          if (max <= 0) return;
+          const next = Math.max(0, Math.min(max, box.scrollLeft + e.deltaY));
+          if (next === box.scrollLeft) return;
+          box.scrollLeft = next;
+          e.preventDefault();
+        };
+        box.addEventListener("wheel", onWheel, { passive: false });
+        return () => box.removeEventListener("wheel", onWheel);
+      }, []);
+
+      // Активная вкладка всегда в видимой части полосы. Своя арифметика вместо
+      // scrollIntoView: тот тянет за собой и страницу по вертикали.
+      useEffect(() => {
+        const box = tabsBoxRef.current;
+        if (!box || !openPath) return;
+        const el = box.querySelector('[data-tab-active="1"]');
+        if (!el) return;
+        const inset = (tabActionsRef.current?.offsetWidth || 0) + 8;
+        const br = box.getBoundingClientRect();
+        const tr = el.getBoundingClientRect();
+        if (tr.left < br.left + inset) box.scrollLeft -= br.left + inset - tr.left;
+        else if (tr.right > br.right - 4) box.scrollLeft += tr.right - br.right + 4;
+      }, [openPath, tabs]);
+
+      // Ширина области редактора: на узкой панели крошки сокращаются до хвоста.
+      useEffect(() => {
+        const el = containerRef.current;
+        if (!el || typeof ResizeObserver === "undefined") return undefined;
+        const ro = new ResizeObserver((entries) => {
+          const w = Math.round(entries[0].contentRect.width || 0);
+          setEdWidth((prev) => (prev === w ? prev : w));
+        });
+        ro.observe(el);
+        return () => ro.disconnect();
+      }, []);
+
+      // Процедуры и функции модуля — для крошки «символ под курсором» и списка
+      // структуры. Разбор по строкам: в BSL нет вложенных объявлений, поэтому
+      // хватает пары «объявление — КонецПроцедуры/КонецФункции».
+      const readSymbols = useCallback((model) => {
+        if (!model) return [];
+        const key = model.uri.toString() + ":" + model.getVersionId();
+        if (symbolsRef.current.key === key) return symbolsRef.current.items;
+        const items = [];
+        const total = model.getLineCount();
+        let open = null;
+        for (let ln = 1; ln <= total; ln++) {
+          const text = model.getLineContent(ln);
+          const decl = /^\s*(Процедура|Функция)\s+([A-Za-zА-Яа-яЁё_][\wА-Яа-яЁё]*)\s*\(/i.exec(text);
+          if (decl) {
+            open = { name: decl[2], line: ln, end: total, kind: decl[1] };
+            items.push(open);
+            continue;
+          }
+          if (open && /^\s*(КонецПроцедуры|КонецФункции)\b/i.test(text)) {
+            open.end = ln;
+            open = null;
+          }
+        }
+        symbolsRef.current = { key, items };
+        return items;
+      }, []);
+
+      const syncCursorSymbol = useCallback(() => {
+        const ed = editorRef.current;
+        const model = modelRef.current;
+        if (!ed || !model) { setCursorSymbol(null); return; }
+        const line = ed.getPosition()?.lineNumber || 1;
+        const hit = readSymbols(model).find((it) => it.line <= line && line <= it.end) || null;
+        setCursorSymbol((prev) => (prev && hit && prev.line === hit.line && prev.name === hit.name ? prev : hit));
+      }, [readSymbols]);
+      symbolSyncRef.current = syncCursorSymbol;
+
+      useEffect(() => {
+        const ed = editorRef.current;
+        if (!ed || !monacoReady) return undefined;
+        const sub = ed.onDidChangeCursorPosition(() => {
+          if (symbolTimerRef.current) clearTimeout(symbolTimerRef.current);
+          symbolTimerRef.current = setTimeout(syncCursorSymbol, 120);
+        });
+        syncCursorSymbol();
+        return () => {
+          sub.dispose?.();
+          if (symbolTimerRef.current) clearTimeout(symbolTimerRef.current);
+        };
+      }, [monacoReady, openPath, syncCursorSymbol]);
+
+      // Список процедур файла: клик по крошке-символу. Пустой модуль (или файл
+      // без объявлений) — тихо ничего не открываем.
+      const openOutline = (event) => {
+        const model = modelRef.current;
+        if (!model) return;
+        const items = readSymbols(model);
+        if (!items.length) return;
+        const r = event.currentTarget.getBoundingClientRect();
+        setOutline({ x: r.left, y: r.bottom + 4, items, active: cursorSymbol ? cursorSymbol.line : null });
+      };
+
+      useEffect(() => {
+        if (!tabMenu && !outline) return undefined;
+        const onKey = (e) => { if (e.key === "Escape") { setTabMenu(null); setOutline(null); } };
+        window.addEventListener("keydown", onKey, true);
+        return () => window.removeEventListener("keydown", onKey, true);
+      }, [tabMenu, outline]);
 
       // Возврат к окну DSH: проверить активный файл на внешние изменения,
       // даже если вкладка не переключалась.
@@ -2587,8 +2840,9 @@ window.__ModuleLoader__.load({
       }, [codeMenu]);
 
       // Где открытый файл — в том дереве, которое сейчас на экране. В метаданных
-      // нужный лист может быть уже отрисован: центрируем его. Если его там нет,
-      // переключаемся на «Файлы»: там файл найдётся всегда.
+      // узел может быть ещё не отрисован (раздел свёрнут), тогда дерево
+      // раскрывается до файла. Режим не переключаем: кнопка «показать в дереве»
+      // в «Метаданных» не должна выбрасывать в «Все файлы».
       const showInTree = async () => {
         const target = openPathRef.current || openPath;
         if (!target) {
@@ -2607,8 +2861,15 @@ window.__ModuleLoader__.load({
             centerRow(same);
             return;
           }
-          setMode("files");
-          await new Promise((resolve) => setTimeout(resolve, 80));
+          try {
+            const info = await fetchJson("/bsl/meta/path?file=" + encodeURIComponent(target));
+            if (info && info.ok && info.chain && info.chain.length) {
+              await revealMetaChain(info.chain, target);
+              return;
+            }
+          } catch {}
+          // Файла нет в метаданных (обычный файл проекта) — тихо остаёмся на месте.
+          return;
         }
         const treePath = await reveal(target);
         setTimeout(() => centerPathInTree(treePath), 120);
@@ -2795,6 +3056,28 @@ window.__ModuleLoader__.load({
         }
       }, [metaExpanded, metaChildren, loadMeta]);
 
+      // Раскрыть метаданные до узла: цепочка ключей приходит от хоста
+      // (/bsl/meta/path), поэтому клиенту не надо знать, что «Общие модули»
+      // лежат внутри «Общих», а модули — в разделе «Модули».
+      const revealMetaChain = useCallback(async (chain, highlight) => {
+        const keys = Array.isArray(chain) ? chain.filter(Boolean) : [];
+        if (!keys.length) return false;
+        const add = new Map();
+        for (const key of keys) {
+          if (metaChildrenRef.current.has(key) || add.has(key)) continue;
+          try {
+            const d = await fetchJson("/bsl/meta/list?p=" + encodeURIComponent(key));
+            if (d && d.ok) add.set(key, d.items || []);
+          } catch {}
+        }
+        const target = highlight || keys[keys.length - 1];
+        pendingMetaCenterRef.current = { target, fallback: keys[keys.length - 1] };
+        if (add.size) setMetaChildren((prev) => { const m = new Map(prev); for (const [k, v] of add) m.set(k, v); return m; });
+        setMetaExpanded((prev) => { const s = new Set(prev); for (const k of keys) s.add(k); return s; });
+        setMetaHighlight(target);
+        return true;
+      }, []);
+
       // Ручное обновление дерева. Свежий файл был виден только в новой сессии
       // по двум причинам: листинги каталогов кэшируются в состоянии клиента и
       // повторно не запрашиваются, а хост держит в памяти разобранные
@@ -2936,6 +3219,21 @@ window.__ModuleLoader__.load({
         // Only mark as scrolled when the row actually rendered — otherwise
         // retry on the next state change.
         if (found) metaScrollRef.current = metaHighlight;
+      }, [metaHighlight, metaExpanded, metaChildren, search]);
+
+      // Центровка узла, до которого только что раскрыли дерево: эффект выше
+      // лишь показывает строку в видимой области, а «показать в дереве» ставит
+      // её по центру. Ждём, пока узел отрисуется, — состояние придёт заново.
+      useEffect(() => {
+        const pending = pendingMetaCenterRef.current;
+        if (!pending) return;
+        const body = treeBodyRef.current;
+        if (!body) return;
+        const rows = [...body.querySelectorAll("[data-meta-path]")];
+        const el = rows.find((n) => n.dataset.metaPath === pending.target) || rows.find((n) => n.dataset.metaPath === pending.fallback);
+        if (!el) return;
+        pendingMetaCenterRef.current = null;
+        centerRow(el);
       }, [metaHighlight, metaExpanded, metaChildren, search]);
 
       // Close the context menu on Escape.
@@ -3388,150 +3686,231 @@ window.__ModuleLoader__.load({
         return renderMetaLevel("", 0);
       };
 
-      return jsxs("div", { ref: rootRef, "data-conversation-composer-overlay": "", style: { position: "relative", display: "flex", flexDirection: "column", height: "100%", minHeight: 0, minWidth: 0, width: "100%", background: "var(--dsw-alias-bg-base)", overflow: "hidden" }, children: [
-        // unsaved-dot + close button per tab, global save button on the right.
-        jsx("div", {
+      // ── Полоса вкладок и хлебные крошки ────────────────────────────────
+      // Вкладка — как в VS Code: иконка типа, имя, точка «не сохранён» вместо
+      // крестика, крестик появляется на наведении. Активная вкладка красится
+      // фоном редактора и «втекает» в код.
+      const tabBtnStyle = {
+        flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center",
+        width: 22, height: 22, border: "none", borderRadius: 6,
+        cursor: "pointer", background: "transparent", color: "#8a94a6", padding: 0,
+      };
+      const ICON_REVERT = jsxs("svg", { width: 13, height: 13, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 2.2, strokeLinecap: "round", strokeLinejoin: "round", children: [
+        jsx("polyline", { key: "a", points: "23 4 23 10 17 10" }),
+        jsx("path", { key: "b", d: "M20.49 15a9 9 0 1 1-2.12-9.36L23 10" }),
+      ] });
+      const ICON_SAVE = jsxs("svg", { width: 13, height: 13, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 2.2, strokeLinecap: "round", strokeLinejoin: "round", children: [
+        jsx("path", { key: "a", d: "M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" }),
+        jsx("polyline", { key: "b", points: "17 21 17 13 7 13 7 21" }),
+        jsx("polyline", { key: "c", points: "7 3 7 8 15 8" }),
+      ] });
+
+      // Иконка вкладки: тип узла из метаданных (тот же набор, что в дереве),
+      // для файлов вне выгрузки — по расширению.
+      const tabIconFor = (path) => {
+        const info = fileCrumbsRef.current.get(path);
+        const last = info && info.ok && info.crumbs && info.crumbs.length ? info.crumbs[info.crumbs.length - 1] : null;
+        if (last && last.icon) return last.icon;
+        const ext = (path.slice(path.lastIndexOf(".")) || "").toLowerCase();
+        if (ext === ".bsl" || ext === ".os") return "commonModule";
+        if (ext === ".xml" || ext === ".mdo") return "common";
+        return null;
+      };
+
+      const tabMenuItem = (label, onClick) => jsx("div", {
+        className: "dsh-bsl-menu-item",
+        onClick,
+        style: { padding: "6px 10px", borderRadius: 6, cursor: "pointer", whiteSpace: "nowrap" },
+        children: label,
+      });
+
+      const renderTabStrip = () => jsxs("div", { ref: tabsBoxRef, key: "tabs", className: "bsl-tabs", children: [
+        // Кнопки файла — в левом углу: правый верхний угол панели занимает
+        // плашка MCP-менеджера. sticky left — чтобы не уезжали при прокрутке.
+        openPath ? jsxs("div", {
+          key: "actions",
+          ref: tabActionsRef,
           style: {
-            flexShrink: 0,
-            display: "flex",
-            alignItems: "center",
-            gap: 4,
-            height: 28,
-            padding: "0 8px",
-            fontSize: 11,
-            color: "var(--dsw-alias-label-secondary, #8a94a6)",
+            position: "sticky", left: 0, zIndex: 3, flexShrink: 0,
+            display: "flex", alignItems: "center", gap: 2,
+            padding: "0 6px 0 4px", marginRight: 4,
             background: "var(--dsw-alias-bg-layer-2)",
-            borderBottom: "1px solid var(--dsw-alias-border-l2)",
-            overflowX: "auto",
-            overflowY: "hidden",
-            scrollbarWidth: "thin",
+            borderRight: "1px solid var(--dsw-alias-border-l2)",
           },
           children: [
-            // Кнопки файла (перечитать с диска / сохранить) держим в ЛЕВОМ углу
-            // полосы вкладок: правый верхний угол панели занимает плашка
-            // MCP-менеджера (position:absolute, top≈44px, right≈14px; её
-            // положение настраивается в самом плагине, но настройка у него не
-            // сохраняется) — раньше она закрывала эти кнопки. sticky left:0 —
-            // чтобы кнопки не уезжали при горизонтальной прокрутке вкладок.
-            openPath ? jsxs("div", { style: { position: "sticky", left: 0, zIndex: 2, flexShrink: 0, display: "flex", alignItems: "center", gap: 8, marginRight: 8, background: "var(--dsw-alias-bg-layer-2)" }, children: [
-              saveError ? jsx("span", { style: { color: "#f44336" }, title: saveError, children: "✕ ошибка сохранения" }) : null,
-              jsx("button", {
-                onClick: () => revertFileRef.current?.(),
-                title: "Перечитать с диска — сбросить несохранённые изменения (" + openPath + ")",
-                style: {
-                  flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center",
-                  width: 20, height: 20, border: "none", borderRadius: 6,
-                  cursor: "pointer", background: "transparent", color: "#8a94a6",
-                  padding: 0, opacity: dirty ? 1 : 0.55,
-                },
-                children: jsx("svg", { width: 13, height: 13, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 2.2, strokeLinecap: "round", strokeLinejoin: "round", children: [
-                  jsx("polyline", { points: "23 4 23 10 17 10" }),
-                  jsx("path", { d: "M20.49 15a9 9 0 1 1-2.12-9.36L23 10" }),
-                ] }),
-              }),
-              jsx("button", {
-                onClick: () => saveFileRef.current?.(),
-                title: saving ? "Сохранение…" : dirty ? "Сохранить (Ctrl+S) — " + openPath : "Сохранено",
-                disabled: saving,
-                style: {
-                  flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center",
-                  width: 20, height: 20, border: "none", borderRadius: 6, cursor: saving ? "wait" : "pointer",
-                  background: "transparent", color: dirty ? "var(--dsw-alias-state-business-primary, #4a9eff)" : "#8a94a6",
-                  padding: 0, opacity: dirty || saving ? 1 : 0.55,
-                },
-                children: jsx("svg", { width: 13, height: 13, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 2.2, strokeLinecap: "round", strokeLinejoin: "round", children: [
-                  jsx("path", { d: "M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" }),
-                  jsx("polyline", { points: "17 21 17 13 7 13 7 21" }),
-                  jsx("polyline", { points: "7 3 7 8 15 8" }),
-                ] }),
-              }),
-            ] }) : null,
-            tabs.length === 0 ? jsx("span", { style: { opacity: 0.5, padding: "0 6px" }, children: "Нет открытых файлов" }) : null,
-            tabs.map((p) => {
-              const isTabDirty = tabDirty.has(p);
-              const active = p === openPath;
-              return jsxs("div", {
-                onClick: () => switchTab(p),
-                onAuxClick: (e) => { if (e.button === 1) { e.preventDefault(); e.stopPropagation(); closeTab(p); } },
-                onMouseDown: (e) => { if (e.button === 1) e.preventDefault(); },
-                title: p + (isTabDirty ? " — есть несохранённые правки" : ""),
-                style: {
-                  flexShrink: 0,
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 5,
-                  height: 22,
-                  padding: "0 6px 0 10px",
-                  borderRadius: 6,
-                  cursor: "pointer",
-                  whiteSpace: "nowrap",
-                  font: "var(--dsw-font-s-14)",
-                  background: active ? "var(--dsw-alias-interactive-bg-hover)" : "transparent",
-                  color: active ? "var(--dsw-alias-label-primary)" : "var(--dsw-alias-label-secondary, #8a94a6)",
-                  boxShadow: active ? "inset 0 -2px 0 var(--dsw-alias-state-business-primary)" : undefined,
-                },
-                children: [
-                  jsx("span", { children: p.split(/[\\/]/).pop() }),
-                  isTabDirty ? jsx("span", { title: "Не сохранён", style: { color: "#ffb300", flexShrink: 0 }, children: "●" }) : null,
-                  jsx("span", {
-                    onClick: (e) => { e.stopPropagation(); closeTab(p); },
-                    title: "Закрыть",
-                    style: {
-                      flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center",
-                      width: 14, height: 14, borderRadius: 4,
-                      cursor: "pointer", opacity: 0.45, fontSize: 12, lineHeight: "12px",
-                    },
-                    onMouseEnter: (e) => { e.currentTarget.style.opacity = "1"; e.currentTarget.style.background = "var(--dsw-alias-interactive-bg-hover)"; },
-                    onMouseLeave: (e) => { e.currentTarget.style.opacity = "0.45"; e.currentTarget.style.background = "transparent"; },
-                    children: "✕",
-                  }),
-                ],
-              });
+            saveError ? jsx("span", { style: { color: "#f44336", fontSize: 12, maxWidth: 120, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }, title: saveError, children: "✕" }) : null,
+            jsx("button", {
+              onClick: () => revertFileRef.current?.(),
+              title: "Перечитать с диска — сбросить несохранённые изменения (" + openPath + ")",
+              style: { ...tabBtnStyle, opacity: dirty ? 1 : 0.5 },
+              children: ICON_REVERT,
             }),
-            // Принять/отклонить изменения по файлу целиком. «Отклонить все»
-            // необратим для рабочей копии, поэтому выполняется вторым кликом.
-            // Группа стоит последней и прижата к правому краю: вкладки идут
-            // слева, поэтому от появления группы и от смены ширины счётчика они
-            // не двигаются. sticky right:0 — как у кнопок файла слева, чтобы
-            // группа оставалась видна при горизонтальной прокрутке вкладок.
-            diffState.total > 0 ? jsxs("span", {
-              style: { position: "sticky", right: 0, zIndex: 2, marginLeft: "auto", paddingLeft: 12, display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0, background: "var(--dsw-alias-bg-layer-2)" },
-              children: [
-                jsx("button", {
-                  className: "bsl-hunk-btn",
-                  style: { visibility: diffState.reviewed > 0 ? "visible" : "hidden" },
-                  onClick: () => toggleReviewedShow(),
-                  title: diffState.show ? "Спрятать просмотренные изменения" : "Показать просмотренные изменения",
-                  children: diffState.show ? "Скрыть просмотренные" : "Просмотрено: " + diffState.reviewed,
-                }),
-                jsx("button", {
-                  className: "bsl-hunk-btn bsl-hunk-btn--reject" + (rejectAllArmed ? " bsl-hunk-btn--armed" : ""),
-                  onClick: () => onRejectAllClick(),
-                  title: rejectAllArmed
-                    ? "Нажмите ещё раз: файл вернётся к состоянию HEAD, правки в нём пропадут"
-                    : "Вернуть файл к состоянию HEAD — правки в файле пропадут",
-                  children: rejectAllArmed ? "Подтвердить откат" : "Отклонить все",
-                }),
-                jsx("button", {
-                  className: "bsl-hunk-btn bsl-hunk-btn--accept",
-                  onClick: () => acceptAllHunks(),
-                  title: "Отметить все изменения просмотренными — подсветка уйдёт",
-                  children: "Принять все",
-                }),
-                jsx("button", {
-                  className: "bsl-hunk-btn",
-                  style: { visibility: diffState.reviewed > 0 ? "visible" : "hidden" },
-                  onClick: () => stageFile(),
-                  title: "Отправить просмотренные изменения в индекс — потом их можно закоммитить (в списке «Изменённые»)",
-                  children: "В индекс",
-                }),
-              ],
-            }) : null,
+            jsx("button", {
+              onClick: () => saveFileRef.current?.(),
+              disabled: saving,
+              title: saving ? "Сохранение…" : dirty ? "Сохранить (Ctrl+S) — " + openPath : "Сохранено",
+              style: { ...tabBtnStyle, cursor: saving ? "wait" : "pointer", color: dirty ? "var(--dsw-alias-state-business-primary, #4a9eff)" : "#8a94a6", opacity: dirty || saving ? 1 : 0.5 },
+              children: ICON_SAVE,
+            }),
           ],
+        }) : null,
+        tabs.length === 0 ? jsx("span", { key: "empty", style: { display: "flex", alignItems: "center", padding: "0 10px", opacity: 0.5, font: "var(--dsw-font-s-14)" }, children: "Нет открытых файлов" }) : null,
+        tabs.map((p) => {
+          const active = p === openPath;
+          const isTabDirty = tabDirty.has(p);
+          const icon = tabIconFor(p);
+          return jsxs("div", {
+            key: p,
+            "data-tab-active": active ? "1" : undefined,
+            className: "bsl-tab" + (active ? " bsl-tab--active" : "") + (isTabDirty ? " bsl-tab--dirty" : ""),
+            onClick: () => switchTab(p),
+            onAuxClick: (e) => { if (e.button === 1) { e.preventDefault(); e.stopPropagation(); closeTab(p); } },
+            onMouseDown: (e) => { if (e.button === 1) e.preventDefault(); },
+            onContextMenu: (e) => { e.preventDefault(); e.stopPropagation(); setTabMenu({ x: e.clientX, y: e.clientY, path: p }); },
+            title: p + (isTabDirty ? " — есть несохранённые правки" : ""),
+            children: [
+              icon ? metaIcon(icon) : null,
+              jsx("span", { className: "bsl-tab-name", children: p.split(/[\\/]/).pop() }),
+              jsx("span", { className: "bsl-tab-dot", title: "Не сохранён" }),
+              jsx("span", { className: "bsl-tab-close", title: "Закрыть", onClick: (e) => { e.stopPropagation(); closeTab(p); }, children: "✕" }),
+            ],
+          });
         }),
-        jsxs("div", { style: { display: "flex", flex: 1, minHeight: 0, minWidth: 0 }, children: [
+        jsx("div", { key: "spacer", style: { flex: 1, minWidth: 12 } }),
+      ] });
+
+      // Путь открытого файла: на узкой панели середина схлопывается в «…»,
+      // остаются конец пути и символ — по ним и ориентируются.
+      const onCrumbClick = (crumb) => {
+        if (crumb.chain && crumb.chain.length) {
+          if (mode !== "meta") setMode("meta");
+          showNotice(null);
+          revealMetaChain(crumb.chain, crumb.highlight || crumb.chain[crumb.chain.length - 1]).catch(() => {});
+          return;
+        }
+        if (crumb.file) { editorRef.current?.focus(); return; }
+        if (!openPath) return;
+        setMode("files");
+        const target = openPath;
+        reveal(target).then((p) => setTimeout(() => centerPathInTree(p), 120)).catch(() => {});
+      };
+
+      const renderCrumbs = () => {
+        if (!openPath) return null;
+        const info = fileCrumbsRef.current.get(openPath);
+        const projectName = rootTitle || ((rootPath || "").replace(/\\/g, "/").split("/").filter(Boolean).pop() || "Проект");
+        const list = [{ label: projectName, icon: "folder", kind: "root" }];
+        if (info && info.ok && info.crumbs && info.crumbs.length) {
+          for (const c of info.crumbs) list.push({ ...c, title: c.file || c.key || c.label });
+        } else {
+          for (const seg of relOf(openPath).split("/").filter(Boolean)) list.push({ label: seg, kind: "node" });
+        }
+        const keep = edWidth && edWidth < 430 ? 2 : edWidth && edWidth < 640 ? 3 : list.length;
+        const clipped = list.length > keep;
+        const shown = clipped ? list.slice(list.length - keep) : list;
+        const nodes = [];
+        if (clipped) nodes.push(jsx("span", { key: "more", className: "bsl-crumb-sep", children: "…" }));
+        shown.forEach((c, idx) => {
+          nodes.push(jsx("span", { key: "sep" + idx, className: "bsl-crumb-sep", children: "›" }));
+          const clickable = Boolean((c.chain && c.chain.length) || c.file);
+          nodes.push(jsxs("span", {
+            key: (c.key || c.label) + idx,
+            className: "bsl-crumb" + (clickable ? "" : " bsl-crumb--static"),
+            title: c.title || c.label,
+            onClick: clickable ? () => onCrumbClick(c) : undefined,
+            children: [
+              c.icon ? metaIcon(c.icon) : null,
+              jsx("span", { className: "bsl-crumb-label", children: c.label }),
+            ],
+          }));
+        });
+        // Символ под курсором: имя процедуры/функции, клик — структура модуля.
+        if (cursorSymbol) {
+          nodes.push(jsx("span", { key: "symsep", className: "bsl-crumb-sep", children: "›" }));
+          nodes.push(jsxs("span", {
+            key: "sym",
+            className: "bsl-crumb",
+            title: cursorSymbol.name + " — структура модуля",
+            onClick: openOutline,
+            children: [
+              jsx("span", { className: "bsl-crumb-sym", children: "ƒ" }),
+              jsx("span", { className: "bsl-crumb-label", children: cursorSymbol.name }),
+            ],
+          }));
+        }
+        return jsx("div", { key: "crumbs", className: "bsl-crumbs", children: nodes });
+      };
+
+      // Панель просмотра изменений: своя строка под крошками, на фоне редактора.
+      // В полосе вкладок ей было тесно: четыре кнопки спорили с вкладками за
+      // ширину. «Просмотрено» и «в индекс» — иконки с подсказкой: закрытый глаз
+      // значит «просмотренное скрыто», открытый — «показано».
+      const ICON_EYE = (open) => jsxs("svg", { width: 15, height: 15, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round", children: [
+        jsx("path", { key: "a", d: "M1.9 12S5.5 5.7 12 5.7 22.1 12 22.1 12 18.5 18.3 12 18.3 1.9 12 1.9 12Z" }),
+        jsx("circle", { key: "b", cx: 12, cy: 12, r: 2.8 }),
+        open ? null : jsx("path", { key: "c", d: "M4 4l16 16" }),
+      ] });
+      const ICON_STAGE = jsxs("svg", { width: 15, height: 15, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round", children: [
+        jsx("path", { key: "a", d: "M12 3v9.5" }),
+        jsx("polyline", { key: "b", points: "8 9 12 13 16 9" }),
+        jsx("path", { key: "c", d: "M4 14.5v3.5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3.5" }),
+      ] });
+
+      const renderReviewBar = () => {
+        if (!openPath || diffState.total === 0) return null;
+        const reviewed = diffState.reviewed;
+        const hasReviewed = reviewed > 0;
+        const eyeTitle = !hasReviewed
+          ? "Просмотренных изменений пока нет: примите изменения, и их можно будет скрыть"
+          : diffState.show
+          ? "Просмотренные показаны — скрыть их (" + reviewed + ")"
+          : "Просмотренные скрыты — показать их (" + reviewed + ")";
+        const stageTitle = hasReviewed
+          ? "Отправить в индекс просмотренное (" + reviewed + ") — потом это можно закоммитить в списке «Изменённые»"
+          : "В индекс уходит просмотренное — сначала примите изменения";
+        return jsxs("div", { key: "reviewbar", className: "bsl-reviewbar", children: [
+          jsxs("button", {
+            className: "bsl-icon-btn" + (hasReviewed ? "" : " bsl-icon-btn--off") + (diffState.show ? " bsl-icon-btn--on" : ""),
+            onClick: () => { if (hasReviewed) toggleReviewedShow(); },
+            title: eyeTitle,
+            "aria-label": eyeTitle,
+            "aria-pressed": diffState.show ? "true" : "false",
+            disabled: !hasReviewed,
+            children: [
+              ICON_EYE(diffState.show),
+              hasReviewed ? jsx("span", { className: "bsl-icon-btn-badge", children: reviewed }) : null,
+            ],
+          }),
+          // «Отклонить все» необратим для рабочей копии — второй клик подтверждает.
+          jsx("button", {
+            className: "bsl-hunk-btn bsl-hunk-btn--reject" + (rejectAllArmed ? " bsl-hunk-btn--armed" : ""),
+            onClick: () => onRejectAllClick(),
+            title: rejectAllArmed
+              ? "Нажмите ещё раз: файл вернётся к состоянию HEAD, правки в нём пропадут"
+              : "Вернуть файл к состоянию HEAD — правки в файле пропадут",
+            children: rejectAllArmed ? "Подтвердить откат" : "Отклонить все",
+          }),
+          jsx("button", {
+            className: "bsl-hunk-btn bsl-hunk-btn--accept",
+            onClick: () => acceptAllHunks(),
+            title: "Отметить все изменения просмотренными — подсветка уйдёт",
+            children: "Принять все",
+          }),
+          jsxs("button", {
+            className: "bsl-icon-btn" + (hasReviewed ? "" : " bsl-icon-btn--off"),
+            onClick: () => { if (hasReviewed) stageFile(); },
+            title: stageTitle,
+            "aria-label": "В индекс",
+            disabled: !hasReviewed,
+            children: [ICON_STAGE],
+          }),
+        ] });
+      };
+
+      return jsxs("div", { ref: rootRef, "data-conversation-composer-overlay": "", style: { position: "relative", display: "flex", flexDirection: "column", height: "100%", minHeight: 0, minWidth: 0, width: "100%", background: "var(--dsw-alias-bg-base)", overflow: "hidden" }, children: [
+        jsxs("div", { key: "main", style: { display: "flex", flex: 1, minHeight: 0, minWidth: 0 }, children: [
           jsxs("div", { style: { width: treeWidth, display: "flex", flexDirection: "column", flexShrink: 0, minHeight: 0 }, children: [
-          jsxs("div", { style: { padding: "2px 6px 6px", flexShrink: 0 }, children: [
+          jsxs("div", { style: { padding: "6px 6px 6px", flexShrink: 0 }, children: [
             jsxs("div", { style: { display: "flex", alignItems: "center", gap: 6, padding: "0 4px 6px" }, children: [
               jsx("div", { style: { flex: 1, minWidth: 0, fontSize: 12, opacity: 0.7, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }, children: mode === "meta"
                 ? (metaInfo?.ok ? (metaInfo.configName || "Конфигурация") + " · " + (META_FORMAT_LABEL[metaInfo.format] || metaInfo.format) : "Метаданные 1С")
@@ -3622,9 +4001,14 @@ window.__ModuleLoader__.load({
           className: "dsh-bsl-resizer",
           style: { width: 4, flexShrink: 0, cursor: "col-resize", minHeight: 0 },
         }),
+                jsxs("div", { style: { flex: 1, minWidth: 0, minHeight: 0, display: "flex", flexDirection: "column" }, children: [
+                  renderTabStrip(),
+                  renderCrumbs(),
+                  renderReviewBar(),
                 jsx("div", {
+                  key: "editor",
                   ref: containerRef,
-                  style: { flex: 1, minWidth: 0, position: "relative" },
+                  style: { flex: 1, minHeight: 0, minWidth: 0, position: "relative" },
                   // Перехватываем в фазе захвата: Monaco тоже слушает contextmenu
                   // и мог бы погасить событие до нас.
                   onContextMenuCapture: (event) => {
@@ -3664,8 +4048,9 @@ window.__ModuleLoader__.load({
                 })
           ) : null,
         ]}),
+                ]}),
         ]}),
-        ctxMenu ? jsxs(React.Fragment, { children: [
+        ctxMenu ? jsxs(React.Fragment, { key: "ctxmenu", children: [
           jsx("div", { style: { position: "fixed", inset: 0, zIndex: 2147482900, background: "transparent" }, onMouseDown: () => setCtxMenu(null), onContextMenu: (e) => { e.preventDefault(); setCtxMenu(null); } }),
           jsx("div", {
             onMouseDown: (e) => e.stopPropagation(),
@@ -3689,8 +4074,66 @@ window.__ModuleLoader__.load({
             ],
           }),
         ]}) : null,
+        // Правый клик по вкладке: закрыть одну, остальные, все.
+        tabMenu ? jsxs(React.Fragment, { key: "tabmenu", children: [
+          jsx("div", { style: { position: "fixed", inset: 0, zIndex: 2147482900, background: "transparent" }, onMouseDown: () => setTabMenu(null), onContextMenu: (e) => { e.preventDefault(); setTabMenu(null); } }),
+          jsx("div", {
+            onMouseDown: (e) => e.stopPropagation(),
+            style: {
+              position: "fixed",
+              left: Math.min(tabMenu.x, (typeof window !== "undefined" ? window.innerWidth : 1200) - 220),
+              top: Math.min(tabMenu.y, (typeof window !== "undefined" ? window.innerHeight : 800) - 130),
+              minWidth: 180,
+              zIndex: 2147482901,
+              background: "var(--dsw-alias-bg-layer-2)",
+              border: "1px solid var(--dsw-alias-border-l2)",
+              borderRadius: 10,
+              boxShadow: "0 8px 30px rgba(0,0,0,.45)",
+              padding: 4,
+              font: "var(--dsw-font-s-14)",
+              color: "var(--dsw-alias-label-primary)",
+            },
+            children: [
+              tabMenuItem("Закрыть", () => { closeTab(tabMenu.path); setTabMenu(null); }),
+              tabMenuItem("Закрыть другие", () => { closeOtherTabs(tabMenu.path); setTabMenu(null); }),
+              tabMenuItem("Закрыть все", () => { closeAllTabs(); setTabMenu(null); }),
+            ],
+          }),
+        ]}) : null,
+        // Структура модуля: процедуры и функции файла.
+        outline ? jsxs(React.Fragment, { key: "outline", children: [
+          jsx("div", { style: { position: "fixed", inset: 0, zIndex: 2147482900, background: "transparent" }, onMouseDown: () => setOutline(null), onContextMenu: (e) => { e.preventDefault(); setOutline(null); } }),
+          jsx("div", {
+            onMouseDown: (e) => e.stopPropagation(),
+            style: {
+              position: "fixed",
+              left: Math.min(outline.x, (typeof window !== "undefined" ? window.innerWidth : 1200) - 300),
+              top: Math.min(outline.y, (typeof window !== "undefined" ? window.innerHeight : 800) - 320),
+              minWidth: 260,
+              maxHeight: 320,
+              overflow: "auto",
+              zIndex: 2147482901,
+              background: "var(--dsw-alias-bg-layer-2)",
+              border: "1px solid var(--dsw-alias-border-l2)",
+              borderRadius: 10,
+              boxShadow: "0 8px 30px rgba(0,0,0,.45)",
+              padding: 4,
+              color: "var(--dsw-alias-label-primary)",
+            },
+            children: outline.items.map((it) => jsxs("div", {
+              className: "bsl-outline-row" + (it.line === outline.active ? " bsl-outline-row--active" : ""),
+              onClick: () => { setOutline(null); goToLine(it.line, 1); },
+              title: it.kind + " " + it.name + " — строка " + it.line,
+              children: [
+                jsx("span", { className: "bsl-crumb-label", children: it.name }),
+                jsx("span", { className: "bsl-outline-kind", children: it.kind + " · " + it.line }),
+              ],
+            }, it.name + ":" + it.line)),
+          }),
+        ]}) : null,
         codeMenu
           ? jsxs(React.Fragment, {
+              key: "codemenu",
               children: [
                 jsx("div", {
                   style: { position: "fixed", inset: 0, zIndex: 2147482900, background: "transparent" },

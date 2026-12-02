@@ -1163,6 +1163,26 @@ async function handleMetaSearch(root, url, res) {
   }
 }
 
+// Путь файла → цепочка узлов дерева метаданных (хлебные крошки и раскрытие
+// дерева до открытого файла). Папка проекта может быть и не выгрузкой 1С —
+// тогда это не отказ, а пустой ответ: крошки покажут обычный путь.
+async function handleMetaPath(root, url, res) {
+  try {
+    const file = url.searchParams.get("file") || "";
+    // Файл вне папки проекта — не отказ: крошки просто покажут обычный путь.
+    const abs = await resolveInside(root, file).catch(() => null);
+    if (!abs) {
+      json(res, 200, { ok: true, group: null, crumbs: [], chain: [] });
+      return;
+    }
+    const m = getMetaModel(root);
+    const out = await m.describePath(abs);
+    json(res, 200, { ok: true, ...out });
+  } catch (e) {
+    json(res, 200, { ok: false, crumbs: [], chain: [], error: e.message });
+  }
+}
+
 // Что с git: какой бинарник найден и видит ли он в папке проекта репозиторий.
 // Нужен настройкам плагина: без git диффов и кнопок индекса нет, и человек
 // должен видеть причину, а не пустой список изменений.
@@ -1528,6 +1548,10 @@ export function apply(ctx, config) {
   reg({
     kind: "prefix", path: "/bsl/meta/search",
     handler: (req, res) => handleMetaSearch(root, new URL(req.url, "http://x"), res),
+  });
+  reg({
+    kind: "prefix", path: "/bsl/meta/path",
+    handler: (req, res) => handleMetaPath(root, new URL(req.url, "http://x"), res),
   });
   reg({
     kind: "exact", path: "/bsl/refresh",
