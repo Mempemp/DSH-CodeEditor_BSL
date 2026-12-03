@@ -2808,7 +2808,7 @@ window.__ModuleLoader__.load({
         const loaded = new Set(children.keys());
         // Последний сегмент — сам файл: его листинг не нужен (loadDir на файле
         // падает с ENOTDIR → 400).
-        const dirSegs = segs.length > 1 ? segs.slice(0, -1) : segs;
+        const dirSegs = segs.slice(0, -1);
         for (const seg of dirSegs) {
           const dirPath = joinPath(current, seg);
           if (!loaded.has(dirPath)) await loadDir(dirPath);
@@ -3125,13 +3125,27 @@ window.__ModuleLoader__.load({
             setMetaError(st.ok ? "" : (st.error || "метаданные не найдены"));
           } else {
             const next = new Map();
+            const knownDirectories = new Set();
+            for (const [parent, entries] of children) {
+              for (const entry of entries || []) {
+                if (entry?.type === "directory") {
+                  knownDirectories.add(normPath(joinPath(parent, entry.name)).replace(/\/+$/, ""));
+                }
+              }
+            }
+            const refreshedExpanded = new Set([...expanded].filter((dir) =>
+              knownDirectories.has(normPath(dir).replace(/\/+$/, "")),
+            ));
             let first = true;
-            for (const d of [rootPath || "", ...expanded]) {
+            for (const d of [rootPath || "", ...refreshedExpanded]) {
               const data = await fetchJson("/bsl/tree?path=" + encodeURIComponent(d || ""));
               next.set(data.path, data.entries);
               if (first) { setRootPath((prev) => prev || data.root || data.path); first = false; }
             }
             setChildren(next);
+            // Old sessions could persist a file path in `expanded`; discard it
+            // so future refreshes only enumerate paths known to be directories.
+            if (refreshedExpanded.size !== expanded.size) setExpanded(refreshedExpanded);
             setTreeError("");
             await refreshGit(true);
           }
@@ -3141,7 +3155,7 @@ window.__ModuleLoader__.load({
         } finally {
           setRefreshBusy(false);
         }
-      }, [refreshBusy, mode, gitFilter, metaExpanded, rootPath, expanded, refreshGit, showNotice]);
+      }, [refreshBusy, mode, gitFilter, metaExpanded, rootPath, expanded, children, refreshGit, showNotice]);
 
       // On first switch to metadata mode: fetch status and the root group list.
       useEffect(() => {

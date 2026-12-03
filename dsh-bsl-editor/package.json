@@ -1,6 +1,6 @@
 {
   "name": "dsh-bsl-editor",
-  "version": "0.9.9",
+  "version": "0.9.10",
   "description": "1С-Редактор кода для DeepSeek Harness: дерево метаданных, Monaco с BSL-грамматикой, предпросмотр Markdown, переход к определению и индикаторы git.",
   "keywords": [
     "dsh",
