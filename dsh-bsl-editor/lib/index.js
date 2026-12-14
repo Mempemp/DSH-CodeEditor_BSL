@@ -993,6 +993,26 @@ async function handleStage(root, req, res) {
   }
 }
 
+// Убрать файл из индекса. Новый файл (его нет в HEAD) — rm --cached: содержимое
+// на диске остаётся, статус снова «??». Изменённый — restore --staged: в индексе
+// опять версия HEAD, правки остаются в рабочей копии.
+async function handleUnstage(root, req, res) {
+  try {
+    const body = JSON.parse(await readBody(req));
+    const abs = await resolveInside(root, String(body.path || ""));
+    const rel = relative(root, abs).replace(/\\/g, "/");
+    const inHead = await runGit(root, ["cat-file", "-e", "HEAD:" + rel]);
+    const r = inHead.ok
+      ? await runGitErr(root, ["restore", "--staged", "--", rel])
+      : await runGitErr(root, ["rm", "--cached", "-f", "--", rel]);
+    if (!r.ok) return json(res, 400, { ok: false, error: r.err || "git не убрал файл из индекса" });
+    gitStatusCache.delete(root);
+    json(res, 200, { ok: true, path: rel, wasNew: !inHead.ok });
+  } catch (e) {
+    json(res, 400, { ok: false, error: e?.message || String(e) });
+  }
+}
+
 // «Всё просмотренное — в индекс» по всем изменённым файлам проекта. Новые файлы
 // сюда не попадают: у них отметок нет, индексируются кнопкой в своей вкладке.
 async function handleStageAll(root, res) {
@@ -1002,10 +1022,16 @@ async function handleStageAll(root, res) {
     // В -z каждая запись — «XY путь»; у переименований следом идёт поле без
     // статуса, поэтому берём только строки с настоящим статусом.
     const rels = [];
+    // Новые файлы в общий заход не берём: у них нет отметок, их добавляет
+    // «Просмотрено» в своей вкладке. Но и молчать о них нельзя — человек жмёт
+    // «всё в индекс» и не понимает, почему новых файлов там нет.
+    let newFiles = 0;
     for (const entry of String(st.output).split("\0")) {
       if (!/^[ MADRCU?!]{2} /.test(entry)) continue;
       const rel = entry.slice(3);
-      if (rel && !(await isUntracked(root, rel))) rels.push(rel);
+      if (!rel) continue;
+      if (await isUntracked(root, rel)) { newFiles++; continue; }
+      rels.push(rel);
     }
     let staged = 0;
     let skipped = 0;
@@ -1026,7 +1052,7 @@ async function handleStageAll(root, res) {
       inIndex += r.inIndex || 0;
     }
     if (staged) gitStatusCache.delete(root);
-    json(res, 200, { ok: true, staged, skipped, inIndex, files, failed, noMarks, already, noMatch });
+    json(res, 200, { ok: true, staged, skipped, inIndex, files, failed, noMarks, already, noMatch, newFiles });
   } catch (e) {
     json(res, 400, { ok: false, error: e?.message || String(e) });
   }
@@ -1524,6 +1550,10 @@ export function apply(ctx, config) {
   reg({
     kind: "exact", path: "/bsl/stage",
     handler: (req, res) => handleStage(root, req, res),
+  });
+  reg({
+    kind: "exact", path: "/bsl/unstage",
+    handler: (req, res) => handleUnstage(root, req, res),
   });
   reg({
     kind: "exact", path: "/bsl/stage-all",

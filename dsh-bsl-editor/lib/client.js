@@ -693,6 +693,9 @@ window.__ModuleLoader__.load({
       const parts = [];
       if (d.staged) parts.push("В индекс отправлено " + d.staged + " " + changesWord(d.staged));
       if (d.skipped) parts.push(d.skipped + " " + changesWord(d.skipped) + " отправить не удалось — файлы правились после просмотра, обновите вид");
+      // Новые файлы общий заход не трогает: у них своя кнопка в вкладке.
+      // Говорим об этом прямо, иначе «в индекс» выглядит сломанной.
+      if (d.newFiles) parts.push(d.newFiles + " " + pluralRu(d.newFiles, "новый файл", "новых файла", "новых файлов") + " остались вне индекса — откройте файл и нажмите «Просмотрено»");
       if (parts.length) return parts.join("; ");
       if (d.already && !d.noMarks) return "Все просмотренные изменения уже в индексе";
       if (d.noMarks) return "Нет просмотренных изменений — отметьте их кнопкой «Принять»";
@@ -1102,6 +1105,7 @@ window.__ModuleLoader__.load({
             // Кнопки перекрашены под тёмный редактор: штатные чипы DSH на нём
             // читаются как второй интерфейс.
             + ".bsl-reviewbar{display:flex;align-items:center;justify-content:flex-end;gap:6px;height:30px;flex:none;padding:0 10px;background:#272822;box-shadow:inset 0 -1px 0 rgba(128,128,128,.18)}"
+            + ".bsl-reviewbar-note{flex:1;font-size:11.5px;color:#7d7d76;text-align:right}"
             + ".bsl-reviewbar .bsl-hunk-btn{background:transparent;border-color:rgba(255,255,255,.16);color:#C8C8C0;box-shadow:none}"
             + ".bsl-reviewbar .bsl-hunk-btn:hover{background:rgba(255,255,255,.08);color:#F8F8F2}"
             + ".bsl-reviewbar .bsl-hunk-btn--reject:hover{background:rgba(248,81,73,.18);border-color:rgba(248,81,73,.55);color:#f88f8a}"
@@ -2372,6 +2376,35 @@ window.__ModuleLoader__.load({
           setHunksBusy(false);
         }
       }, [acceptAllHunks, refreshGit, setHunksBusy]);
+
+      // Убрать новый файл из индекса: он снова становится «не в git», содержимое
+      // на диске остаётся (git rm --cached). Понадобилось, когда «Просмотрено»
+      // нажали не на тот файл, — иначе откатить это было нечем.
+      const unstageFile = useCallback(async () => {
+        const path = openPathRef.current;
+        if (!path) return;
+        if (hunkBusyRef.current) return;
+        setHunksBusy(true);
+        try {
+          const res = await fetch("/bsl/unstage", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ path }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok || data.ok === false) {
+            showNotice("Убрать из индекса не удалось: " + (data.error || ("HTTP " + res.status)), false, "warning");
+            return;
+          }
+          showNotice("Файл убран из индекса: он снова новый, на диске остался", false, "success");
+          await refreshGitDecorationsRef.current?.(path);
+          refreshGit();
+        } catch (e) {
+          showNotice("Убрать из индекса не удалось: " + (e?.message || String(e)), false, "warning");
+        } finally {
+          setHunksBusy(false);
+        }
+      }, [refreshGit, setHunksBusy]);
 
       // То же по всем изменённым файлам проекта разом.
       const stageAllReviewed = useCallback(async () => {
@@ -3855,9 +3888,29 @@ window.__ModuleLoader__.load({
         jsx("polyline", { key: "b", points: "8 9 12 13 16 9" }),
         jsx("path", { key: "c", d: "M4 14.5v3.5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3.5" }),
       ] });
+      const ICON_CHECK = jsx("svg", { width: 14, height: 14, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 2.2, strokeLinecap: "round", strokeLinejoin: "round", style: { marginRight: 4 }, children: jsx("polyline", { points: "20 6 9 17 4 12" }) });
 
       const renderReviewBar = () => {
-        if (!openPath || diffState.total === 0) return null;
+        if (!openPath) return null;
+        const st = String(gitFiles.get(openPath) || "");
+        // Новый файл: диффа у него нет (сравнивать не с чем), но добавить его в
+        // индекс из интерфейса нужно. Делить на блоки нечего — весь файл и есть
+        // изменение, поэтому единственное действие: «Просмотрено» = git add.
+        if (st === "??") {
+          return jsxs("div", { key: "reviewbar", className: "bsl-reviewbar", children: [
+            jsx("span", { className: "bsl-reviewbar-note", children: "файл ещё не в git" }),
+            jsxs("button", {
+              className: "bsl-hunk-btn bsl-hunk-btn--accept",
+              onClick: () => stageFile(),
+              title: "Просмотрено — добавить новый файл в индекс целиком (git add). Вернуть обратно: «Убрать из индекса»",
+              children: [ICON_CHECK, "Просмотрено"],
+            }),
+          ] });
+        }
+        // Файл уже в индексе, но его нет в HEAD: откат через checkout невозможен,
+        // вместо «Отклонить все» — «Убрать из индекса».
+        const addedToIndex = st === "A" || st === "AM";
+        if (diffState.total === 0 && !addedToIndex) return null;
         const reviewed = diffState.reviewed;
         const hasReviewed = reviewed > 0;
         const eyeTitle = !hasReviewed
@@ -3865,7 +3918,9 @@ window.__ModuleLoader__.load({
           : diffState.show
           ? "Просмотренные показаны — скрыть их (" + reviewed + ")"
           : "Просмотренные скрыты — показать их (" + reviewed + ")";
-        const stageTitle = hasReviewed
+        const stageTitle = addedToIndex
+          ? "Файл в индексе целиком — отправлять больше нечего"
+          : hasReviewed
           ? "Отправить в индекс просмотренное (" + reviewed + ") — потом это можно закоммитить в списке «Изменённые»"
           : "В индекс уходит просмотренное — сначала примите изменения";
         return jsxs("div", { key: "reviewbar", className: "bsl-reviewbar", children: [
@@ -3882,14 +3937,23 @@ window.__ModuleLoader__.load({
             ],
           }),
           // «Отклонить все» необратим для рабочей копии — второй клик подтверждает.
-          jsx("button", {
-            className: "bsl-hunk-btn bsl-hunk-btn--reject" + (rejectAllArmed ? " bsl-hunk-btn--armed" : ""),
-            onClick: () => onRejectAllClick(),
-            title: rejectAllArmed
-              ? "Нажмите ещё раз: файл вернётся к состоянию HEAD, правки в нём пропадут"
-              : "Вернуть файл к состоянию HEAD — правки в файле пропадут",
-            children: rejectAllArmed ? "Подтвердить откат" : "Отклонить все",
-          }),
+          // У нового файла, уже лежащего в индексе, отката к HEAD нет: там кнопка
+          // возвращает файл в «не в git», не трогая диск.
+          addedToIndex
+            ? jsx("button", {
+                className: "bsl-hunk-btn bsl-hunk-btn--reject",
+                onClick: () => unstageFile(),
+                title: "Убрать файл из индекса — он снова станет новым, файл на диске останется",
+                children: "Убрать из индекса",
+              })
+            : jsx("button", {
+                className: "bsl-hunk-btn bsl-hunk-btn--reject" + (rejectAllArmed ? " bsl-hunk-btn--armed" : ""),
+                onClick: () => onRejectAllClick(),
+                title: rejectAllArmed
+                  ? "Нажмите ещё раз: файл вернётся к состоянию HEAD, правки в нём пропадут"
+                  : "Вернуть файл к состоянию HEAD — правки в файле пропадут",
+                children: rejectAllArmed ? "Подтвердить откат" : "Отклонить все",
+              }),
           jsx("button", {
             className: "bsl-hunk-btn bsl-hunk-btn--accept",
             onClick: () => acceptAllHunks(),
@@ -3897,11 +3961,11 @@ window.__ModuleLoader__.load({
             children: "Принять все",
           }),
           jsxs("button", {
-            className: "bsl-icon-btn" + (hasReviewed ? "" : " bsl-icon-btn--off"),
-            onClick: () => { if (hasReviewed) stageFile(); },
+            className: "bsl-icon-btn" + (hasReviewed && !addedToIndex ? "" : " bsl-icon-btn--off"),
+            onClick: () => { if (hasReviewed && !addedToIndex) stageFile(); },
             title: stageTitle,
             "aria-label": "В индекс",
-            disabled: !hasReviewed,
+            disabled: !hasReviewed || addedToIndex,
             children: [ICON_STAGE],
           }),
         ] });
