@@ -1014,7 +1014,7 @@ async function handleUnstage(root, req, res) {
 }
 
 // «Всё просмотренное — в индекс» по всем изменённым файлам проекта. Новые файлы
-// сюда не попадают: у них отметок нет, индексируются кнопкой в своей вкладке.
+// кладём целиком: отметок у них нет, но из интерфейса иначе новый файл не добавить.
 async function handleStageAll(root, res) {
   try {
     const st = await runGit(root, ["status", "--porcelain", "-z", "--untracked-files=all"]);
@@ -1022,15 +1022,10 @@ async function handleStageAll(root, res) {
     // В -z каждая запись — «XY путь»; у переименований следом идёт поле без
     // статуса, поэтому берём только строки с настоящим статусом.
     const rels = [];
-    // Новые файлы в общий заход не берём: у них нет отметок, их добавляет
-    // «Просмотрено» в своей вкладке. Но и молчать о них нельзя — человек жмёт
-    // «всё в индекс» и не понимает, почему новых файлов там нет.
-    let newFiles = 0;
     for (const entry of String(st.output).split("\0")) {
       if (!/^[ MADRCU?!]{2} /.test(entry)) continue;
       const rel = entry.slice(3);
       if (!rel) continue;
-      if (await isUntracked(root, rel)) { newFiles++; continue; }
       rels.push(rel);
     }
     let staged = 0;
@@ -1039,12 +1034,17 @@ async function handleStageAll(root, res) {
     let already = 0;
     let inIndex = 0;
     let noMatch = 0;
+    let newFiles = 0;
     const files = [];
     const failed = [];
     for (const rel of rels) {
       const r = await stageOneFile(root, rel);
       if (r.error) { failed.push(rel + ": " + r.error); continue; }
-      if (r.staged) { staged += r.staged; files.push(rel); }
+      if (r.staged) {
+        staged += r.staged;
+        files.push(rel);
+        if (r.untracked) newFiles++;
+      }
       else if (r.reason === "no-marks") noMarks++;
       else if (r.reason === "no-diff" || r.reason === "in-index") already++;
       else if (r.reason === "no-match") noMatch++;
