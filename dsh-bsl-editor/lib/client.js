@@ -965,9 +965,8 @@ window.__ModuleLoader__.load({
       const staticNavRef = useRef(null); // { word, targets, index } for F12 cycling
       const f12BoundRef = useRef(null); // editor.addCommand id — bind F12 once
       const diffNavRef = useRef({ anchors: [], index: -1 }); // якоря изменений + текущий индекс (вне useState — без ререндеров)
-      const diffWidgetRef = useRef(null); // overlay-виджет навигации { dom, label, up, down, stage }
+      const diffWidgetRef = useRef(null); // overlay-виджет навигации { dom, label, up, down }
       const navigateDiffRef = useRef(null);
-      const stageFileRef = useRef(null); // «В индекс» для нового файла в overlay-виджете
       // Изменения диффа открытого файла — сырьё для вида: «принять»/«отклонить»
       // перерисовывают вид отсюда, без нового запроса к git.
       const diffHunksRef = useRef([]);
@@ -1128,8 +1127,6 @@ window.__ModuleLoader__.load({
             + ".bsl-reviewbar .bsl-hunk-btn--stage{background:rgba(46,160,67,.14);border-color:rgba(46,160,67,.45);color:#7ee2a8}"
             + ".bsl-reviewbar .bsl-hunk-btn--stage:hover{background:rgba(46,160,67,.24);border-color:rgba(46,160,67,.65);color:#a6f0c4}"
             + ".bsl-reviewbar .bsl-hunk-btn--armed{background:rgba(248,81,73,.22)!important;border-color:rgba(248,81,73,.6)!important;color:#f88f8a!important}"
-            + ".bsl-diff-stage-btn{border:1px solid rgba(46,160,67,.45);background:rgba(46,160,67,.14);color:#7ee2a8;cursor:pointer;border-radius:6px;height:26px;padding:0 9px;font-size:12px;font-weight:600;display:none;align-items:center;white-space:nowrap;font-family:var(--dsw-font-family,inherit)}"
-            + ".bsl-diff-stage-btn:hover{background:rgba(46,160,67,.24);border-color:rgba(46,160,67,.65);color:#a6f0c4}"
             + ".bsl-icon-btn{display:inline-flex;align-items:center;justify-content:center;gap:4px;height:22px;min-width:28px;padding:0 6px;border:1px solid transparent;border-radius:6px;background:transparent;color:#A0A09A;cursor:pointer;font-family:var(--dsw-font-family,inherit);font-size:12px;line-height:1}"
             + ".bsl-icon-btn:hover{background:rgba(255,255,255,.08);color:#F8F8F2}"
             + ".bsl-icon-btn--on{color:#7aaaff;border-color:rgba(122,170,255,.45);background:rgba(122,170,255,.12)}"
@@ -2006,35 +2003,17 @@ window.__ModuleLoader__.load({
           down.textContent = "↓";
           down.title = "Следующее изменение (Alt+↓)";
           down.onclick = () => navigateDiffRef.current?.(1);
-          // У нового файла изменений для перехода нет: вместо мёртвых стрелок —
-          // кнопка «В индекс», которая кладёт файл целиком (тот же stageFile).
-          const stage = document.createElement("button");
-          stage.type = "button";
-          stage.className = "bsl-diff-stage-btn";
-          stage.textContent = "В индекс";
-          stage.title = "Добавить новый файл в индекс целиком (git add)";
-          stage.onmousedown = (e) => { e.preventDefault(); e.stopPropagation(); };
-          stage.onclick = (e) => { e.preventDefault(); e.stopPropagation(); stageFileRef.current?.(); };
           dom.appendChild(up);
           dom.appendChild(label);
           dom.appendChild(down);
-          dom.appendChild(stage);
           ed.addOverlayWidget({ getId: () => "bsl.gitnav", getDomNode: () => dom, getPosition: () => null });
-          w = { dom, label, up, down, stage };
+          w = { dom, label, up, down };
           diffWidgetRef.current = w;
         }
-        w.dom.style.display = (anchors.length || isNewUntracked) ? "inline-flex" : "none";
-        if (isNewUntracked) {
-          w.up.style.display = "none";
-          w.down.style.display = "none";
-          w.label.textContent = "новый файл";
-          w.stage.style.display = "inline-flex";
-        } else {
-          w.up.style.display = "inline-flex";
-          w.down.style.display = "inline-flex";
-          w.label.textContent = anchors.length ? "1 / " + anchors.length : "";
-          w.stage.style.display = "none";
-        }
+        w.dom.style.display = anchors.length ? "inline-flex" : "none";
+        w.up.style.display = "inline-flex";
+        w.down.style.display = "inline-flex";
+        w.label.textContent = anchors.length ? "1 / " + anchors.length : "";
 
         // Миникарта занимает правый край, кнопки должны встать левее неё.
         // Размер миникарты задаёт Monaco, поэтому ширину кладём в CSS-переменную.
@@ -2403,14 +2382,13 @@ window.__ModuleLoader__.load({
           // Новый файл уходит в индекс целиком: отмечаем его просмотренным,
           // иначе он тут же вернётся в счётчик одним большим изменением.
           if (data.untracked) await acceptAllHunks();
-          refreshGit();
+          refreshGit(true);
         } catch (e) {
           showNotice("В индекс не удалось: " + (e?.message || String(e)), false, "warning");
         } finally {
           setHunksBusy(false);
         }
       }, [acceptAllHunks, refreshGit, setHunksBusy]);
-      stageFileRef.current = stageFile;
 
       // Убрать новый файл из индекса: он снова становится «не в git», содержимое
       // на диске остаётся (git rm --cached). Понадобилось, когда «Просмотрено»
@@ -2433,7 +2411,7 @@ window.__ModuleLoader__.load({
           }
           showNotice("Файл убран из индекса: он снова новый, на диске остался", false, "success");
           await refreshGitDecorationsRef.current?.(path);
-          refreshGit();
+          refreshGit(true);
         } catch (e) {
           showNotice("Убрать из индекса не удалось: " + (e?.message || String(e)), false, "warning");
         } finally {
@@ -2457,7 +2435,7 @@ window.__ModuleLoader__.load({
           showNotice(stageAllReasonText(data), false, stageTone(data));
           const p = openPathRef.current;
           if (p) await refreshGitDecorationsRef.current?.(p);
-          refreshGit();
+          refreshGit(true);
         } catch (e) {
           showNotice("В индекс не удалось: " + (e?.message || String(e)), false, "warning");
         } finally {
@@ -2507,7 +2485,7 @@ window.__ModuleLoader__.load({
           showNotice("Закоммичено: " + (data.summary || (data.files + " файлов")), false, "success");
           const p = openPathRef.current;
           if (p) await refreshGitDecorationsRef.current?.(p);
-          refreshGit();
+          refreshGit(true);
         } catch (e) {
           setCommitError(e?.message || String(e));
         } finally {
@@ -3930,11 +3908,11 @@ window.__ModuleLoader__.load({
         // изменение, поэтому единственное действие: «Просмотрено» = git add.
         if (st === "??") {
           return jsxs("div", { key: "reviewbar", className: "bsl-reviewbar", children: [
-            jsx("span", { className: "bsl-reviewbar-note", children: "файл ещё не в git · «Просмотрено» добавит в индекс" }),
+            jsx("span", { className: "bsl-reviewbar-note", children: "файл ещё не в git" }),
             jsxs("button", {
               className: "bsl-hunk-btn bsl-hunk-btn--accept bsl-hunk-btn--stage",
               onClick: () => stageFile(),
-              title: "Просмотрено — добавить новый файл в индекс целиком (git add). Вернуть обратно: «Убрать из индекса»",
+              title: "Добавить новый файл в индекс",
               children: [ICON_CHECK, "Просмотрено"],
             }),
           ] });
@@ -3943,11 +3921,11 @@ window.__ModuleLoader__.load({
         // два — сказать, что можно коммитить, и дать вернуть обратно.
         if (st === "A") {
           return jsxs("div", { key: "reviewbar", className: "bsl-reviewbar", children: [
-            jsx("span", { className: "bsl-reviewbar-note", children: "файл в индексе — можно коммитить" }),
+            jsx("span", { className: "bsl-reviewbar-note", children: "файл в индексе" }),
             jsx("button", {
               className: "bsl-hunk-btn bsl-hunk-btn--reject",
               onClick: () => unstageFile(),
-              title: "Убрать файл из индекса — он снова станет новым, файл на диске останется",
+              title: "Вернуть файл в «не в git» — на диске он останется",
               children: "Убрать из индекса",
             }),
           ] });
@@ -3970,7 +3948,7 @@ window.__ModuleLoader__.load({
           : "В индекс уходит просмотренное — сначала примите изменения";
         return jsxs("div", { key: "reviewbar", className: "bsl-reviewbar", children: [
           addedToIndex
-            ? jsx("span", { className: "bsl-reviewbar-note", children: "файл в индексе — можно коммитить" })
+            ? jsx("span", { className: "bsl-reviewbar-note", children: "файл в индексе" })
             : null,
           jsxs("button", {
             className: "bsl-icon-btn" + (hasReviewed ? "" : " bsl-icon-btn--off") + (diffState.show ? " bsl-icon-btn--on" : ""),
@@ -3991,7 +3969,7 @@ window.__ModuleLoader__.load({
             ? jsx("button", {
                 className: "bsl-hunk-btn bsl-hunk-btn--reject",
                 onClick: () => unstageFile(),
-                title: "Убрать файл из индекса — он снова станет новым, файл на диске останется",
+                title: "Вернуть файл в «не в git» — на диске он останется",
                 children: "Убрать из индекса",
               })
             : jsx("button", {

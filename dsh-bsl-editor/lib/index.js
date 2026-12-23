@@ -9,7 +9,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, promises as fs, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, relative, normalize, isAbsolute } from "node:path";
+import { join, relative, normalize, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import z from "schemastery";
 import { MetaModel, META_ICON_NAMES } from "./metadata.js";
@@ -573,7 +573,7 @@ async function handleWrite(root, req, res) {
     // Сохранение могло изменить git-статус (M / ?? / чисто): сбрасываем кэш
     // статусов и помечаем индекс имён устаревшим, иначе свежий файл не виден
     // ни в дереве, ни в режиме «Изменённые».
-    gitStatusCache.delete(root);
+    bumpGitStatus(root);
     searchIndex.builtAt = 0;
     json(res, 200, { ok: true, path: abs, bom: bomFlag, encoding });
   } catch (e) {
@@ -585,6 +585,37 @@ async function handleWrite(root, req, res) {
 // на каждый клик по дереву метаданных в режиме фильтра.
 let gitStatusCache = new Map(); // root -> { at, files }
 const GIT_STATUS_TTL = 5000;
+const gitStatusEpoch = new Map(); // gitRootKey(root) -> поколение сброса кэша
+const gitTopCache = new Map(); // gitRootKey(root) -> { at, value }
+
+function bumpGitStatus(root) {
+  gitStatusCache.delete(root);
+  const key = gitRootKey(root);
+  gitStatusEpoch.set(key, (gitStatusEpoch.get(key) || 0) + 1);
+}
+
+// Пути из `git status --porcelain -z` отсчитываются от корня репозитория, а не от
+// cwd. Корень воркспейса может быть вложен в репозиторий — приводим путь к корню
+// воркспейса и отбрасываем файлы вне него.
+async function gitTopLevel(root) {
+  const key = gitRootKey(root);
+  const cached = gitTopCache.get(key);
+  if (cached && Date.now() - cached.at < 60_000) return cached.value;
+  const r = await runGit(root, ["rev-parse", "--show-toplevel"]);
+  const value = r.ok ? String(r.output || "").trim() : "";
+  gitTopCache.set(key, { at: Date.now(), value });
+  return value;
+}
+
+function statusPathToRoot(gitTop, root, gitRel) {
+  const rel = String(gitRel || "").replace(/\\/g, "/");
+  if (!rel) return "";
+  if (!gitTop) return rel;
+  const abs = resolve(gitTop, ...rel.split("/"));
+  const fromRoot = relative(root, abs).replace(/\\/g, "/");
+  if (!fromRoot || fromRoot === "." || fromRoot === ".." || fromRoot.startsWith("../") || isAbsolute(fromRoot)) return "";
+  return fromRoot;
+}
 async function handleGitStatus(root, res, opts) {
   // fresh=1 — явное обновление из интерфейса (кнопка «Обновить дерево»):
   // кэш не читаем, иначе на экране остаются статусы пятисекундной давности.
@@ -593,13 +624,15 @@ async function handleGitStatus(root, res, opts) {
   // Без git показывать нечего — и молчать об этом нельзя: пустой список
   // изменений читается как «изменений нет», хотя причина другая.
   if (!git.found) return json(res, 200, { ok: false, files: [], git, reason: "no-git" });
-  if (fresh) gitStatusCache.delete(root);
+  if (fresh) bumpGitStatus(root);
   const cached = gitStatusCache.get(root);
   if (cached && Date.now() - cached.at < GIT_STATUS_TTL) {
     return json(res, 200, { ok: true, files: cached.files, git });
   }
   // Новые файлы показываем всегда: --untracked-files=all перечисляет их
   // поштучно вместо свёртки каталога в одну строку "?? dir/".
+  const rootKey = gitRootKey(root);
+  const epoch = gitStatusEpoch.get(rootKey) || 0;
   const r = await runGit(root, ["status", "--porcelain", "-z", "--untracked-files=all"]);
   if (!r.ok) {
     // Причину называет сам git: «не отработал» без его слов не объясняет ничего.
@@ -616,17 +649,20 @@ async function handleGitStatus(root, res, opts) {
     });
   }
   const files = [];
+  const gitTop = await gitTopLevel(root);
   const parts = r.output.split("\0");
   for (let i = 0; i < parts.length; i++) {
     const line = parts[i];
     if (!line || line.length < 4) continue;
     const status = line.slice(0, 2).trim();
-    const path = line.slice(3).replace(/\\/g, "/").replace(/\/+$/, "");
+    const path = statusPathToRoot(gitTop, root, line.slice(3).replace(/\\/g, "/").replace(/\/+$/, ""));
     if (path) files.push({ status, path });
     // Переименование/копия: следующая часть — исходный путь, пропускаем её.
     if (status.startsWith("R") || status.startsWith("C")) i += 1;
   }
-  gitStatusCache.set(root, { at: Date.now(), files });
+  // Пока шёл git status, статус могли сбросить (например, stage-all): старый
+  // ответ не кладём в кэш, иначе UI ещё пять секунд видит файл вне индекса.
+  if ((gitStatusEpoch.get(rootKey) || 0) === epoch) gitStatusCache.set(root, { at: Date.now(), files });
   json(res, 200, { ok: true, files, git });
 }
 
@@ -734,7 +770,7 @@ async function handleRevertHunk(root, req, res) {
     args.push(patchFile);
     const applied = await runGitErr(root, args);
     if (!applied.ok) return json(res, 400, { ok: false, error: applied.err || "git apply -R не прошёл" });
-    gitStatusCache.delete(root);
+    bumpGitStatus(root);
     json(res, 200, { ok: true, index, source });
   } catch (e) {
     json(res, 400, { ok: false, error: e?.message || String(e) });
@@ -751,7 +787,7 @@ async function handleRevertFile(root, req, res) {
     const rel = relative(root, abs).replace(/\\/g, "/");
     const r = await runGitErr(root, ["checkout", "HEAD", "--", rel]);
     if (!r.ok) return json(res, 400, { ok: false, error: r.err || "git checkout не прошёл" });
-    gitStatusCache.delete(root);
+    bumpGitStatus(root);
     json(res, 200, { ok: true, path: rel });
   } catch (e) {
     json(res, 400, { ok: false, error: e?.message || String(e) });
@@ -915,9 +951,9 @@ async function reviewedMarks(root, rel, headSha) {
 // Второй нужен, чтобы не называть ошибкой то, что ошибкой не является: изменение,
 // уже лежащий в индексе (его отправили раньше), попадал в «не совпали», и
 // человек читал «файл менялся после просмотра» там, где файл не менялся.
-async function stageOneFile(root, rel) {
+async function stageOneFile(root, rel, options = {}) {
   try {
-    if (await isUntracked(root, rel)) {
+    if (options.untracked === true || await isUntracked(root, rel)) {
       const add = await runGitErr(root, ["add", "--", rel]);
       if (!add.ok) return { error: add.err || "git add не прошёл" };
       return { untracked: true, staged: 1, skipped: 0, inIndex: 0 };
@@ -977,7 +1013,7 @@ async function handleStage(root, req, res) {
     const rel = relative(root, abs).replace(/\\/g, "/");
     const r = await stageOneFile(root, rel);
     if (r.error) return json(res, 400, { ok: false, error: r.error });
-    gitStatusCache.delete(root);
+    bumpGitStatus(root);
     json(res, 200, {
       ok: true,
       staged: r.staged || 0,
@@ -1006,7 +1042,7 @@ async function handleUnstage(root, req, res) {
       ? await runGitErr(root, ["restore", "--staged", "--", rel])
       : await runGitErr(root, ["rm", "--cached", "-f", "--", rel]);
     if (!r.ok) return json(res, 400, { ok: false, error: r.err || "git не убрал файл из индекса" });
-    gitStatusCache.delete(root);
+    bumpGitStatus(root);
     json(res, 200, { ok: true, path: rel, wasNew: !inHead.ok });
   } catch (e) {
     json(res, 400, { ok: false, error: e?.message || String(e) });
@@ -1020,13 +1056,17 @@ async function handleStageAll(root, res) {
     const st = await runGit(root, ["status", "--porcelain", "-z", "--untracked-files=all"]);
     if (!st.ok) return json(res, 400, { ok: false, error: st.error || "git status не отработал" });
     // В -z каждая запись — «XY путь»; у переименований следом идёт поле без
-    // статуса, поэтому берём только строки с настоящим статусом.
+    // статуса, поэтому берём только строки с настоящим статусом. Пути приходят
+    // от корня git-репозитория, а stageOneFile работает от корня воркспейса.
+    const gitTop = await gitTopLevel(root);
     const rels = [];
+    const seen = new Set();
     for (const entry of String(st.output).split("\0")) {
       if (!/^[ MADRCU?!]{2} /.test(entry)) continue;
-      const rel = entry.slice(3);
-      if (!rel) continue;
-      rels.push(rel);
+      const rel = statusPathToRoot(gitTop, root, entry.slice(3));
+      if (!rel || seen.has(rel)) continue;
+      seen.add(rel);
+      rels.push({ rel, untracked: entry.slice(0, 2) === "??" });
     }
     let staged = 0;
     let skipped = 0;
@@ -1037,8 +1077,8 @@ async function handleStageAll(root, res) {
     let newFiles = 0;
     const files = [];
     const failed = [];
-    for (const rel of rels) {
-      const r = await stageOneFile(root, rel);
+    for (const { rel, untracked } of rels) {
+      const r = await stageOneFile(root, rel, { untracked });
       if (r.error) { failed.push(rel + ": " + r.error); continue; }
       if (r.staged) {
         staged += r.staged;
@@ -1051,7 +1091,7 @@ async function handleStageAll(root, res) {
       skipped += r.skipped || 0;
       inIndex += r.inIndex || 0;
     }
-    if (staged) gitStatusCache.delete(root);
+    if (staged) bumpGitStatus(root);
     json(res, 200, { ok: true, staged, skipped, inIndex, files, failed, noMarks, already, noMatch, newFiles });
   } catch (e) {
     json(res, 400, { ok: false, error: e?.message || String(e) });
@@ -1093,7 +1133,7 @@ async function handleCommit(root, req, res) {
     if (!files.length) return json(res, 400, { ok: false, error: "в индексе ничего нет" });
     const r = await runGitErr(root, ["commit", "-m", message]);
     if (!r.ok) return json(res, 400, { ok: false, error: r.err || "git commit не прошёл" });
-    gitStatusCache.delete(root);
+    bumpGitStatus(root);
     json(res, 200, { ok: true, files: files.length, summary: String(r.out).split("\n")[0] || "" });
   } catch (e) {
     json(res, 400, { ok: false, error: e?.message || String(e) });
@@ -1273,6 +1313,8 @@ async function handleGitInit(root, _req, res) {
   // убивает git по дороге, поэтому первый коммит доходит до конца.
   const add = await runGit(root, ["add", "-A"]);
   const commit = await runGit(root, ["commit", "-m", "Первый коммит: исходное состояние проекта"]);
+  gitTopCache.delete(gitRootKey(root));
+  bumpGitStatus(root);
   json(res, 200, {
     ok: true,
     repo: root,
@@ -1285,7 +1327,7 @@ async function handleGitInit(root, _req, res) {
 // памяти, — статусы git, поисковый индекс и разобранные метаданные. Без этого
 // свежий файл или новый объект появлялись только в новой сессии DSH.
 async function handleRefreshAll(root, _req, res) {
-  gitStatusCache.delete(root);
+  bumpGitStatus(root);
   searchIndex.builtAt = 0;
   metaModel = null;
   // git могли поставить, пока приложение работало.
